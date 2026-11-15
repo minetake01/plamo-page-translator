@@ -2,6 +2,8 @@ export type Protocol = 'plamo' | 'openai-chat';
 
 export type RegionAction = 'translate' | 'skip' | 'labels_only' | 'descend';
 
+export type SitePolicy = 'always' | 'never';
+
 export interface Settings {
   protocol: Protocol;
   endpoint: string;
@@ -10,7 +12,7 @@ export interface Settings {
   targetLang: string;
   form: 'polite' | 'plain';
   autoTranslate: boolean;
-  siteDisabled: string[];
+  sitePolicies: Record<string, SitePolicy>;
   timeoutMs: number;
   concurrency: number;
   addSpecialTokens: boolean;

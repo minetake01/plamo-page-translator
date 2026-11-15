@@ -24,6 +24,8 @@ const keyField = $<HTMLElement>('#key-field');
 const probeResult = $<HTMLSpanElement>('#probe-result');
 const geminiResult = $<HTMLSpanElement>('#gemini-result');
 const saveResult = $<HTMLParagraphElement>('#save-result');
+const siteRules = $<HTMLUListElement>('#site-rules');
+const siteRulesEmpty = $<HTMLParagraphElement>('#site-rules-empty');
 
 for (const language of LANGUAGES) {
   const option = document.createElement('option');
@@ -33,6 +35,44 @@ for (const language of LANGUAGES) {
 }
 
 let settings: Settings;
+
+function renderSiteRules(): void {
+  siteRules.replaceChildren();
+  const entries = Object.entries(settings.sitePolicies).sort(([a], [b]) => a.localeCompare(b));
+  siteRulesEmpty.hidden = entries.length > 0;
+  for (const [siteOrigin, policy] of entries) {
+    const item = document.createElement('li');
+    const name = document.createElement('span');
+    name.className = 'origin';
+    name.textContent = siteOrigin;
+    const select = document.createElement('select');
+    select.setAttribute('aria-label', `${siteOrigin} の翻訳`);
+    for (const [value, text] of [['always', '常に翻訳'], ['never', '翻訳しない']] as const) {
+      const option = document.createElement('option');
+      option.value = value;
+      option.textContent = text;
+      select.append(option);
+    }
+    select.value = policy;
+    select.addEventListener('change', () => {
+      settings.sitePolicies = {
+        ...settings.sitePolicies,
+        [siteOrigin]: select.value === 'never' ? 'never' : 'always',
+      };
+    });
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '削除';
+    remove.addEventListener('click', () => {
+      const next = { ...settings.sitePolicies };
+      delete next[siteOrigin];
+      settings.sitePolicies = next;
+      renderSiteRules();
+    });
+    item.append(name, select, remove);
+    siteRules.append(item);
+  }
+}
 
 function apply(settingsValue: Settings): void {
   protocol.value = settingsValue.protocol;
@@ -52,6 +92,7 @@ function apply(settingsValue: Settings): void {
   geminiEndpoint.value = settingsValue.geminiEndpoint;
   geminiScreenshot.checked = settingsValue.geminiScreenshot;
   keyField.dataset.hidden = settingsValue.protocol === 'plamo' ? 'true' : 'false';
+  renderSiteRules();
 }
 
 function read(): Settings {

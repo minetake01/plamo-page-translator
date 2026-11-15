@@ -1,4 +1,4 @@
-import type { Settings } from './types';
+import type { Settings, SitePolicy } from './types';
 
 export const STORAGE_KEY = 'plamo-settings';
 
@@ -10,7 +10,7 @@ export const DEFAULT_SETTINGS: Settings = {
   targetLang: 'ja',
   form: 'polite',
   autoTranslate: true,
-  siteDisabled: [],
+  sitePolicies: {},
   timeoutMs: 20_000,
   concurrency: 2,
   addSpecialTokens: true,
@@ -23,15 +23,23 @@ export const DEFAULT_SETTINGS: Settings = {
   testMode: false,
 };
 
+function isSitePolicy(value: unknown): value is SitePolicy {
+  return value === 'always' || value === 'never';
+}
+
 export function mergeSettings(raw: unknown): Settings {
-  if (typeof raw !== 'object' || raw === null) return { ...DEFAULT_SETTINGS };
+  if (typeof raw !== 'object' || raw === null) return { ...DEFAULT_SETTINGS, sitePolicies: {} };
   const value = raw as Partial<Settings>;
   const merged: Settings = {
     ...DEFAULT_SETTINGS,
     ...value,
-    siteDisabled: Array.isArray(value.siteDisabled)
-      ? value.siteDisabled.filter((item): item is string => typeof item === 'string')
-      : [...DEFAULT_SETTINGS.siteDisabled],
+    sitePolicies: typeof value.sitePolicies === 'object' && value.sitePolicies !== null && !Array.isArray(value.sitePolicies)
+      ? Object.fromEntries(
+          Object.entries(value.sitePolicies).filter(
+            (entry): entry is [string, SitePolicy] => isSitePolicy(entry[1]),
+          ),
+        )
+      : {},
   };
   if (merged.protocol !== 'plamo' && merged.protocol !== 'openai-chat') {
     merged.protocol = DEFAULT_SETTINGS.protocol;
@@ -60,8 +68,15 @@ export async function saveSettings(settings: Settings): Promise<Settings> {
   return merged;
 }
 
-export function isSiteDisabled(settings: Settings, origin: string): boolean {
-  return settings.siteDisabled.includes(origin);
+export function sitePolicyFor(settings: Settings, origin: string): SitePolicy | undefined {
+  return Object.hasOwn(settings.sitePolicies, origin) ? settings.sitePolicies[origin] : undefined;
+}
+
+export function shouldAutoTranslate(settings: Settings, origin: string): boolean {
+  const policy = sitePolicyFor(settings, origin);
+  if (policy === 'always') return true;
+  if (policy === 'never') return false;
+  return settings.autoTranslate;
 }
 
 export function originOf(url: string): string {

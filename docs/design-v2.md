@@ -16,7 +16,7 @@ v1 からの変更点:
 |---|---|---|
 | 対象ブラウザ | Chrome/Edge 中心 | **Firefox（Zen）を第一対象、Chrome も対応** |
 | 表示 | 対訳デフォルト | **訳文のみ**（原文を置換し、OFF で完全復元） |
-| 起動 | 手動 + サイト別 | **自動翻訳**。サイトごとに無効化 |
+| 起動 | 手動 + サイト別 | **自動翻訳**。サイトごとに「常に翻訳」「翻訳しない」 |
 | DOM 戦略 | 原文を残す対訳 | **Markdown 化（URL プレースホルダ）＋ 型付きスロットのフォールバックで置換** |
 | 言語判定 | `lang` + ローカル | **`lang` を信用しない**。ページ/ブロック単位で判定。Gemini Decision 1 を第二意見に使う |
 | 領域判定 | ヒューリスティック + 手動 | **構造認識 + スクリーンショット + Gemini Decision 1** + 手動ピッカー |
@@ -37,7 +37,8 @@ v1 からの変更点:
 
 1. **Firefox（Zen）と Chrome で動く**。Firefox は MV3 のイベントページ、
    Chrome は MV3 の Service Worker として実装する（WXT で両ターゲットをビルド）。
-2. ページを開いたら**自動で翻訳**する。ただし**サイトごとに無効化**できる。
+2. ページを開いたら**自動で翻訳**する。ただし**サイトごとに「常に翻訳」「翻訳しない」を設定**できる。
+   「常に翻訳」は全体の自動翻訳がオフでも翻訳し、「翻訳しない」でも手動翻訳はできる。
    ターゲット言語は設定で変更できる（既定は日本語）。
 3. 表示は**訳文のみ**。原文は DOM から消すが、OFF で**完全に復元**できる。
 4. **インライン要素（リンク・強調・コード・画像・改行）を壊さない**。
@@ -65,7 +66,7 @@ v1 からの変更点:
 ```text
 ┌──────────────────────── ページ（content script, isolated world） ────────────────────────┐
 │                                                                                         │
-│  Gate: サイト無効 / meta notranslate / html translate=no / ページ言語 == target        │
+│  Gate: サイトルール / meta notranslate / html translate=no / ページ言語 == target      │
 │    │                                                                                    │
 │    ▼                                                                                    │
 │  Structure: スケルトン抽出 → Profile 照合（完全一致/類似）                              │
@@ -470,7 +471,7 @@ PLaMo 0.8B で確認した結果:
 - 復元は `InlineRun.snapshot` と `InlineRun.nodes` で行う（§3.4）。
 - 翻訳前に `snapshot(run.nodes)` で全要素の子ノードとテキストの `data` を保存する。
 - `lang` / `dir` を変更した場合は、`Map<Element, {lang, dir}>` に元値を保存する。
-- OFF / サイト無効 / 手動 skip で、訳文ノードを remove し、`restoreTree` で子ノードを戻し、
+- OFF / サイトルール「翻訳しない」 / 手動 skip で、訳文ノードを remove し、`restoreTree` で子ノードを戻し、
   元ノードをアンカー位置に再挿入する。
 - サイトが再レンダリングして要素が切断された場合は、`isConnected` を確認して復元を諦める
   （ページ側が新しい DOM を持っている）。
@@ -1547,7 +1548,7 @@ type DecisionAnswer =
   - 「Gemini で構造を学習しました」
 - ボタン:
   - 「翻訳を解除」/「もう一度翻訳」
-  - 「このサイトで自動翻訳を無効化」
+  - サイトルール: 「既定」/「常に翻訳」/「翻訳しない」
   - 「領域を選択」
   - 「このページを再学習」
 - 設定へのリンク。
@@ -1566,7 +1567,7 @@ type DecisionAnswer =
   - 使用量表示（今日の呼び出し回数・トークン・概算費用。制限はしない）
   - 「接続テスト」
 - サイトルール:
-  - ドメインごとの自動翻訳 ON/OFF
+  - ドメインごとの「常に翻訳 / 翻訳しない」の一覧・変更・削除
   - プロファイル一覧（origin、pathPattern、最終使用、ルール数）
   - プロファイルの削除/エクスポート/インポート
 - デバッグ:
@@ -1590,7 +1591,7 @@ type DecisionAnswer =
 
 ```text
 page load (document_idle)
-  → サイト無効? → 終了
+  → サイトルール「翻訳しない」? → 終了
   → meta notranslate / html translate=no? → 終了（手動なら確認）
   → ページ言語判定（プロファイル or ローカル or Gemini）
   → ターゲット言語? → 「日本語ページ」表示して終了
@@ -1600,16 +1601,18 @@ page load (document_idle)
   → バッジ更新
 ```
 
+- サイトルール「常に翻訳」は、全体の自動翻訳がオフでも翻訳を開始する。
 - 初回の新規構造では、Gemini 判定の間 1〜2 秒待つことがある。ステータスを表示する。
 - プロファイルがあるページは待ちなしで翻訳を開始する。
 - ページが重い場合は、可視領域から翻訳する。
 
-### 9.5 サイト無効化
+### 9.5 サイトルール（常に翻訳 / 翻訳しない）
 
-- ポップアップの「このサイトで自動翻訳を無効化」で `origin` 単位のルールを保存。
-- 無効化中は content script がスキャンしない。バッジも出さない。
-- 手動で「1 回だけ翻訳」は可能。
-- サイトルールはオプションで一覧・削除できる。
+- ポップアップの「このサイト」で「既定 / 常に翻訳 / 翻訳しない」を選び、`origin` 単位で保存。
+- 「既定」は全体の「ページを開いたら自動翻訳」に従う。
+- 「常に翻訳」は全体の自動翻訳がオフでも、このサイトを自動翻訳する。
+- 「翻訳しない」では content script が自動翻訳せず、バッジも出さない。手動の「翻訳する」は可能。
+- サイトルールはオプションで一覧・変更・削除できる。
 
 ### 9.6 手動選択の流れ
 
@@ -1673,7 +1676,7 @@ Alt+Shift+P（または右クリックメニュー「領域を選択」）
 
 ```ts
 async function gate(tabId, frameId) {
-  if (siteDisabled(location.origin)) return { action: 'stop', reason: 'site-disabled' }
+  if (!shouldAutoTranslate(settings, location.origin)) return { action: 'stop', reason: 'site-policy' }
   if (hasGoogleNotranslateMeta() && !force) return { action: 'stop', reason: 'meta-notranslate' }
   if (document.documentElement.translate === false && !force) return { action: 'stop', reason: 'html-no-translate' }
 
@@ -1872,7 +1875,7 @@ async function translateUnit(run) {
 | 手動選択 | skip/translate が即時反映され、類似ページにも適用される |
 | プロファイル | 2 ページ目で Gemini 呼び出し 0 回 |
 | Gemini なし | ローカル判定だけで翻訳が完了する |
-| Zen | 自動翻訳、サイト無効、手動ピッカー、復元が動く |
+| Zen | 自動翻訳、サイトルール、手動ピッカー、復元が動く |
 | 失敗時 | サーバ停止/Gemini 失敗でも原文が残り、ページが壊れない |
 
 ---
@@ -1891,7 +1894,7 @@ async function translateUnit(run) {
 - WXT + TypeScript で Firefox MV3。
 - content: ゲート、スキャン、スロット、再構築、復元。
 - background: PLaMo クライアント、PFML3、キュー、キャッシュ。
-- ポップアップ: 翻訳 ON/OFF、サイト無効、進捗。
+- ポップアップ: 翻訳 ON/OFF、サイトルール、進捗。
 - ローカル言語判定。
 
 ### Phase 2: 構造と手動（3〜4 日）
@@ -1945,7 +1948,7 @@ async function translateUnit(run) {
 | リスク | 影響 | 対策 |
 |---|---|---|
 | スロットの欠落/破損 | 文が壊れる | 検証、別マーカー再試行、テキスト単位フォールバック、fail closed |
-| 訳文のみでサイト JS が壊れる | ページ機能の不具合 | 原文ノードを保存して復元、サイト無効、領域 skip |
+| 訳文のみでサイト JS が壊れる | ページ機能の不具合 | 原文ノードを保存して復元、サイトルール、領域 skip |
 | React/Vue の再レンダリング | 訳文が消える/競合 | MutationObserver で再翻訳、skip 設定 |
 | Gemini のコスト/プライバシー | 課金・情報送信 | 初回のみ、スクリーンショット任意、黒塗り、ローカルプロキシ |
 | Gemini の判定ミス | 誤った領域 | confidence 閾値、ヒューリスティック併用、手動上書き |

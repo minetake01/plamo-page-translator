@@ -17,7 +17,8 @@ let geminiRequests = 0;
 let geminiHadImage = false;
 const geminiKinds = [];
 const server = createServer(async (request, response) => {
-  if (request.url === '/decisions' && request.method === 'POST') {
+  const pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
+  if (pathname === '/decisions' && request.method === 'POST') {
     geminiRequests += 1;
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -42,13 +43,13 @@ const server = createServer(async (request, response) => {
     response.end(JSON.stringify({ answers, usage: { total_input_tokens: 100, total_output_tokens: 0 } }));
     return;
   }
-  if (request.url === '/article.html') {
+  if (pathname === '/article.html') {
     const html = await readFile(fixture, 'utf8');
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     response.end(html);
     return;
   }
-  if (request.url === '/article2.html') {
+  if (pathname === '/article2.html') {
     const html = (await readFile(fixture, 'utf8')).replace(
       'How regional failover works',
       'How regional failover works, part two',
@@ -57,7 +58,7 @@ const server = createServer(async (request, response) => {
     response.end(html);
     return;
   }
-  if (request.url === '/japanese.html') {
+  if (pathname === '/japanese.html') {
     const html = await readFile(join(root, 'test', 'fixtures', 'japanese-lang-mismatch.html'), 'utf8');
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     response.end(html);
@@ -93,7 +94,7 @@ try {
     targetLang: 'ja',
     form: 'polite',
     autoTranslate: true,
-    siteDisabled: [],
+    sitePolicies: {},
     timeoutMs: 20_000,
     concurrency: 2,
     addSpecialTokens: true,
@@ -162,6 +163,41 @@ try {
   console.log(JSON.stringify({ japanese }, null, 2));
   await page.screenshot({ path: join(artifacts, 'japanese-after.png'), fullPage: true });
 
+  const siteOrigin = `http://127.0.0.1:${port}`;
+  const setSettings = (patch) => worker.evaluate(async (settingsPatch) => {
+    const key = 'plamo-settings';
+    const current = await chrome.storage.local.get(key);
+    await chrome.storage.local.set({ [key]: { ...current[key], ...settingsPatch } });
+  }, patch);
+
+  await setSettings({ autoTranslate: false, sitePolicies: { [siteOrigin]: 'always' } });
+  await page.goto(`${siteOrigin}/article.html?policy=always`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.documentElement.dataset.plamoState === 'done', null, { timeout: 45_000 });
+  const always = await page.evaluate(() => ({
+    state: document.documentElement.dataset.plamoState,
+    h1: document.querySelector('h1')?.textContent,
+  }));
+  console.log(JSON.stringify({ always }, null, 2));
+
+  await setSettings({ autoTranslate: true, sitePolicies: { [siteOrigin]: 'never' } });
+  await page.goto(`${siteOrigin}/article.html?policy=never`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => {
+    const root = document.documentElement;
+    return Boolean(root.dataset.plamoStats) && root.dataset.plamoState === 'idle';
+  }, null, { timeout: 20_000 });
+  const never = await page.evaluate(() => ({
+    state: document.documentElement.dataset.plamoState,
+    h1: document.querySelector('h1')?.textContent,
+    message: document.documentElement.dataset.plamoStats,
+  }));
+  console.log(JSON.stringify({ never }, null, 2));
+  await page.screenshot({ path: join(artifacts, 'site-never.png'), fullPage: true });
+
+  await setSettings({ autoTranslate: true, sitePolicies: {} });
+  await page.goto(`${siteOrigin}/article.html?policy=auto`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.documentElement.dataset.plamoState === 'done', null, { timeout: 45_000 });
+
+  await setSettings({ sitePolicies: { [siteOrigin]: 'always' } });
   const extensionId = await worker.evaluate(() => chrome.runtime.id);
   const popup = await context.newPage();
   await popup.goto(`chrome-extension://${extensionId}/popup.html`);
@@ -173,8 +209,9 @@ try {
   await options.goto(`chrome-extension://${extensionId}/options.html`);
   await options.waitForSelector('#endpoint');
   const optionsEndpoint = await options.inputValue('#endpoint');
+  const siteRule = await options.evaluate(() => document.querySelector('#site-rules')?.textContent?.trim() ?? '');
   await options.screenshot({ path: join(artifacts, 'options.png'), fullPage: true });
-  console.log(JSON.stringify({ extensionId, popupText: popupText.slice(0, 200), optionsEndpoint }, null, 2));
+  console.log(JSON.stringify({ extensionId, popupText: popupText.slice(0, 200), optionsEndpoint, siteRule }, null, 2));
 } finally {
   await context.close();
   server.close();

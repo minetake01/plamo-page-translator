@@ -3,7 +3,7 @@ import { applyMarkdown, restoreMarkdown, serializeInline, type MarkdownState } f
 import { send } from '../lib/messages';
 import { isLikelyTargetBlock, isProbablyTarget, normalizeLanguage } from '../lib/languages';
 import { pathPattern, skeletonSignature, viewportClass } from '../lib/profile';
-import { STORAGE_KEY } from '../lib/settings';
+import { shouldAutoTranslate, sitePolicyFor, STORAGE_KEY } from '../lib/settings';
 import type { RegionAction, RegionInfo, RegionRule, Settings, SiteProfile, Status } from '../lib/types';
 
 let settings: Settings | undefined;
@@ -13,6 +13,7 @@ let pageLang = '';
 let geminiCalls = 0;
 let geminiRegions = 0;
 let running = false;
+let runId = 0;
 let translated = new WeakSet<Element>();
 const applied = new Map<Element, MarkdownState>();
 let observer: MutationObserver | null = null;
@@ -120,18 +121,22 @@ async function ensureProfile(): Promise<SiteProfile | null> {
 async function start(force = false): Promise<void> {
   if (running) return;
   running = true;
+  const run = ++runId;
   try {
     settings = await send<Settings>({ type: 'settings:get' });
-    if (!settings.autoTranslate && !force) {
-      setStatus({ state: 'idle', translated: 0, total: 0 });
-      return;
-    }
-    if (settings.siteDisabled.includes(location.origin)) {
-      setStatus({ state: 'idle', translated: 0, total: 0, message: 'site disabled' });
+    if (!force && !shouldAutoTranslate(settings, location.origin)) {
+      setStatus({
+        state: 'idle',
+        translated: 0,
+        total: 0,
+        message: sitePolicyFor(settings, location.origin) === 'never'
+          ? 'このサイトは翻訳しない設定です'
+          : '自動翻訳はオフです',
+      });
       return;
     }
     if (pageOptOut(document) && !force) {
-      setStatus({ state: 'idle', translated: 0, total: 0, message: 'page opted out' });
+      setStatus({ state: 'idle', translated: 0, total: 0, message: 'このページは翻訳しない設定です' });
       return;
     }
     const sample = sampleText();
@@ -149,11 +154,12 @@ async function start(force = false): Promise<void> {
     pageLang = normalizeLanguage(detected.lang) ?? '';
     const target = normalizeLanguage(settings.targetLang) ?? settings.targetLang;
     if (pageLang === target || isProbablyTarget(sample, target)) {
-      setStatus({ state: 'already-target', translated: 0, total: 0, message: 'already in target language' });
+      setStatus({ state: 'already-target', translated: 0, total: 0, message: 'このページは翻訳先の言語です' });
       return;
     }
 
     const siteProfile = await ensureProfile();
+    if (run !== runId) return;
     const blocks = findTranslatableBlocks(document, siteProfile?.regions ?? []);
     const queue = blocks.filter((block) => shouldTranslate(block, target));
     setStatus({ state: 'translating', translated: 0, total: queue.length });
@@ -166,14 +172,17 @@ async function start(force = false): Promise<void> {
           cursor += 1;
           const block = queue[index];
           if (!block) return;
-          await translateBlock(block, target, index);
+          if (run !== runId) return;
+          await translateBlock(block, target, index, run);
         }
       },
     );
     await Promise.all(workers);
+    if (run !== runId) return;
     setStatus({ state: 'done', translated: queue.length, total: queue.length });
     startObserver();
   } catch (error) {
+    if (run !== runId) return;
     setStatus({
       state: 'error',
       translated: 0,
@@ -181,7 +190,7 @@ async function start(force = false): Promise<void> {
       message: error instanceof Error ? error.message : String(error),
     });
   } finally {
-    running = false;
+    if (run === runId) running = false;
   }
 }
 
@@ -194,7 +203,7 @@ function shouldTranslate(block: Element, target: string): boolean {
   return true;
 }
 
-async function translateBlock(block: Element, target: string, index: number): Promise<void> {
+async function translateBlock(block: Element, target: string, index: number, run: number): Promise<void> {
   const serialized = serializeInline(Array.from(block.childNodes));
   if (!serialized.ok || serialized.markdown.trim() === '') return;
   try {
@@ -208,6 +217,7 @@ async function translateBlock(block: Element, target: string, index: number): Pr
         form: target === 'ja' ? settings?.form : undefined,
       },
     });
+    if (run !== runId) return;
     const state = applyMarkdown(block, response.text, serialized, target, settings?.langChange ?? true);
     if (!state) return;
     applied.set(block, state);
@@ -219,6 +229,9 @@ async function translateBlock(block: Element, target: string, index: number): Pr
 }
 
 function restoreAll(): void {
+  runId += 1;
+  running = false;
+  stopObserver();
   for (const state of applied.values()) restoreMarkdown(state);
   applied.clear();
   translated = new WeakSet();
@@ -248,6 +261,10 @@ function startObserver(): void {
 function stopObserver(): void {
   observer?.disconnect();
   observer = null;
+  if (observerTimer !== undefined) {
+    window.clearTimeout(observerTimer);
+    observerTimer = undefined;
+  }
 }
 
 function delay(ms: number): Promise<void> {
@@ -447,19 +464,35 @@ browser.runtime.onMessage.addListener((message: { type?: string }) => {
   return undefined;
 });
 
+async function applySettingsChange(): Promise<void> {
+  const previousPolicy = settings ? sitePolicyFor(settings, location.origin) : undefined;
+  try {
+    settings = await send<Settings>({ type: 'settings:get' });
+  } catch {
+    return;
+  }
+  if (sitePolicyFor(settings, location.origin) === 'never') {
+    if (previousPolicy !== 'never') {
+      restoreAll();
+      setStatus({ state: 'idle', translated: 0, total: 0, message: 'このサイトは翻訳しない設定です' });
+    }
+    return;
+  }
+  void start(false);
+}
+
 browser.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes[STORAGE_KEY]) {
-    void start(true);
+    void applySettingsChange();
   }
 });
 
 window.setInterval(() => {
   if (location.href !== lastUrl) {
     lastUrl = location.href;
-    stopObserver();
     restoreAll();
     profile = null;
-    void start(true);
+    void start(false);
   }
 }, 1_000);
 

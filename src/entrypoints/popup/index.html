@@ -26,10 +26,14 @@
       <button id="restore">原文に戻す</button>
     </div>
 
-    <label class="check">
-      <input id="site-disabled" type="checkbox" />
-      <span>このサイトでは自動翻訳しない</span>
-    </label>
+    <fieldset id="site-policy" class="policy">
+      <legend>このサイト</legend>
+      <div class="segments">
+        <label><input type="radio" name="site-policy" value="auto" /><span>既定</span></label>
+        <label><input type="radio" name="site-policy" value="always" /><span>常に翻訳</span></label>
+        <label><input type="radio" name="site-policy" value="never" /><span>翻訳しない</span></label>
+      </div>
+    </fieldset>
 
     <button id="pick" class="wide">領域を選択（翻訳する/しない）</button>
 

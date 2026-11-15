@@ -1,6 +1,7 @@
 import { LANGUAGES } from '../../lib/languages';
 import { send } from '../../lib/messages';
-import type { Settings, Status } from '../../lib/types';
+import { sitePolicyFor } from '../../lib/settings';
+import type { Settings, SitePolicy, Status } from '../../lib/types';
 
 let settings: Settings;
 let tabId: number | undefined;
@@ -10,13 +11,24 @@ const target = document.querySelector<HTMLSelectElement>('#target')!;
 const status = document.querySelector<HTMLParagraphElement>('#status')!;
 const badge = document.querySelector<HTMLSpanElement>('#badge')!;
 const serverStatus = document.querySelector<HTMLParagraphElement>('#server-status')!;
-const siteDisabled = document.querySelector<HTMLInputElement>('#site-disabled')!;
+const policyField = document.querySelector<HTMLFieldSetElement>('#site-policy')!;
+const policyInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="site-policy"]'));
 
 for (const language of LANGUAGES) {
   const option = document.createElement('option');
   option.value = language.code;
   option.textContent = `${language.label} (${language.code})`;
   target.append(option);
+}
+
+function currentPolicy(): SitePolicy | 'auto' {
+  return (origin ? sitePolicyFor(settings, origin) : undefined) ?? 'auto';
+}
+
+function renderPolicy(): void {
+  policyField.hidden = origin === '';
+  const policy = currentPolicy();
+  for (const input of policyInputs) input.checked = input.value === policy;
 }
 
 function renderStatus(next: Status): void {
@@ -35,7 +47,7 @@ function renderStatus(next: Status): void {
 async function save(): Promise<void> {
   settings = await send<Settings>({ type: 'settings:set', settings });
   target.value = settings.targetLang;
-  siteDisabled.checked = settings.siteDisabled.includes(origin);
+  renderPolicy();
 }
 
 async function refreshStatus(): Promise<void> {
@@ -48,15 +60,32 @@ async function refreshStatus(): Promise<void> {
   }
 }
 
+function refreshSoon(): void {
+  window.setTimeout(() => void refreshStatus(), 200);
+  window.setTimeout(() => void refreshStatus(), 1_200);
+}
+
 async function sendToTab(message: { type: string }): Promise<void> {
   if (tabId === undefined) return;
   try {
     await browser.tabs.sendMessage(tabId, message);
-    window.setTimeout(() => void refreshStatus(), 200);
-    window.setTimeout(() => void refreshStatus(), 1_200);
+    refreshSoon();
   } catch {
     renderStatus({ state: 'idle', translated: 0, total: 0, message: 'このページでは利用できません' });
   }
+}
+
+async function applyPolicy(value: string): Promise<void> {
+  if (!origin) {
+    renderPolicy();
+    return;
+  }
+  const policies = { ...settings.sitePolicies };
+  if (value === 'always' || value === 'never') policies[origin] = value;
+  else delete policies[origin];
+  settings.sitePolicies = policies;
+  await save();
+  refreshSoon();
 }
 
 async function init(): Promise<void> {
@@ -66,9 +95,14 @@ async function init(): Promise<void> {
   const [tab] = await browser.tabs.query({ active: true, currentWindow: true });
   tabId = tab?.id;
   if (tab?.url) {
-    try { origin = new URL(tab.url).origin; } catch { origin = ''; }
+    try {
+      const url = new URL(tab.url);
+      origin = url.protocol === 'http:' || url.protocol === 'https:' ? url.origin : '';
+    } catch {
+      origin = '';
+    }
   }
-  siteDisabled.checked = origin !== '' && settings.siteDisabled.includes(origin);
+  renderPolicy();
 
   const probe = await send<{ ok: boolean; models: string[] }>({ type: 'probe' }).catch(() => ({ ok: false, models: [] }));
   serverStatus.textContent = probe.ok
@@ -88,14 +122,10 @@ document.querySelector('#restore')?.addEventListener('click', () => { void sendT
 document.querySelector('#pick')?.addEventListener('click', () => { void sendToTab({ type: 'ui:pick' }); });
 document.querySelector('#options')?.addEventListener('click', () => { void browser.runtime.openOptionsPage(); });
 
-siteDisabled.addEventListener('change', async () => {
-  if (!origin) return;
-  const set = new Set(settings.siteDisabled);
-  if (siteDisabled.checked) set.add(origin);
-  else set.delete(origin);
-  settings.siteDisabled = [...set];
-  await save();
-  await sendToTab({ type: siteDisabled.checked ? 'ui:restore' : 'ui:translate' });
-});
+for (const input of policyInputs) {
+  input.addEventListener('change', () => {
+    if (input.checked) void applyPolicy(input.value);
+  });
+}
 
 void init();

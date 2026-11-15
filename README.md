@@ -10,7 +10,8 @@ Firefox（Zen）/ Chrome 拡張。MVP 実装。
 
 ## 現在できること
 
-- ページを開くと自動翻訳。サイト単位で無効化。
+- ページを開くと自動翻訳。サイト単位で「常に翻訳」「翻訳しない」を設定
+  （「常に翻訳」は全体の自動翻訳がオフでも翻訳し、「翻訳しない」でも手動翻訳はできる）。
 - 訳文のみ。原文は DOM に保持し、OFF で復元。
 - インライン要素を Markdown（URL は `__PLAMO_A0__` などのプレースホルダ）に変換し、
   リンク・強調・コード・画像・br を壊さずに再構築。
@@ -62,8 +63,8 @@ plamo-page-translator/
 │  ├─ entrypoints/
 │  │  ├─ background.ts    # 設定、翻訳、Gemini、プロファイル、スクショ
 │  │  ├─ content.ts       # ゲート、スキャン、Markdown 再構築、ピッカー
-│  │  ├─ popup/           # 翻訳 ON/OFF、サイト無効、領域選択
-│  │  └─ options/         # endpoint / protocol / Gemini 設定
+│  │  ├─ popup/           # 翻訳 ON/OFF、サイト別ルール、領域選択
+│  │  └─ options/         # endpoint / protocol / Gemini / サイトルール設定
 │  └─ lib/
 │     ├─ markdown.ts      # Markdown 化・AST マッピング・復元
 │     ├─ dom.ts           # 除外判定、ブロック抽出、領域ヒューリスティック
