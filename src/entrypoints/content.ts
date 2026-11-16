@@ -1,7 +1,7 @@
 import { buildHeuristicRegions, blockText, contextFor, findTranslatableBlocks, isExcludedElement, needsDecision, pageOptOut, pageScope, stableSelector } from '../lib/dom';
 import { applyMarkdown, restoreMarkdown, serializeInline, type MarkdownState } from '../lib/markdown';
 import { send } from '../lib/messages';
-import { isLikelyTargetBlock, isProbablyTarget, normalizeLanguage } from '../lib/languages';
+import { blockSourceLang, isLikelyTargetBlock, isProbablyTarget, normalizeLanguage } from '../lib/languages';
 import { pathPattern, skeletonSignature, viewportClass } from '../lib/profile';
 import { shouldAutoTranslate, sitePolicyFor, STORAGE_KEY } from '../lib/settings';
 import type { RegionAction, RegionInfo, RegionRule, Settings, SiteProfile, Status } from '../lib/types';
@@ -31,6 +31,7 @@ function setStatus(next: Status): void {
       skipped: Math.max(0, next.total - next.translated),
       failed: 0,
       profileHit: Boolean(profile),
+      pageLang,
       geminiCalls,
       geminiRegions,
       geminiQuestions: geminiRegions,
@@ -85,10 +86,10 @@ async function classifyWithGemini(regions: RegionInfo[]): Promise<RegionInfo[]> 
   }
 }
 
-async function ensureProfile(): Promise<SiteProfile | null> {
+async function matchProfile(): Promise<SiteProfile | null> {
   if (profile) return profile;
   const signature = skeletonSignature(document);
-  const saved = await send<SiteProfile | null>({
+  profile = await send<SiteProfile | null>({
     type: 'profile:match',
     query: {
       origin: location.origin,
@@ -97,10 +98,12 @@ async function ensureProfile(): Promise<SiteProfile | null> {
       viewport: viewportClass(),
     },
   });
-  if (saved) {
-    profile = saved;
-    return saved;
-  }
+  return profile;
+}
+
+async function learnProfile(): Promise<SiteProfile> {
+  if (profile) return profile;
+  const signature = skeletonSignature(document);
   let regions = buildHeuristicRegions(document);
   regions = await classifyWithGemini(regions);
   profile = await send<SiteProfile>({
@@ -116,6 +119,10 @@ async function ensureProfile(): Promise<SiteProfile | null> {
     },
   });
   return profile;
+}
+
+async function ensureProfile(): Promise<SiteProfile> {
+  return (await matchProfile()) ?? (await learnProfile());
 }
 
 async function start(force = false): Promise<void> {
@@ -153,15 +160,29 @@ async function start(force = false): Promise<void> {
     }
     pageLang = normalizeLanguage(detected.lang) ?? '';
     const target = normalizeLanguage(settings.targetLang) ?? settings.targetLang;
-    if (pageLang === target || isProbablyTarget(sample, target)) {
-      setStatus({ state: 'already-target', translated: 0, total: 0, message: 'このページは翻訳先の言語です' });
+    const pageIsTarget = pageLang === target || isProbablyTarget(sample, target);
+
+    await matchProfile();
+    if (run !== runId) return;
+    const collect = (): Element[] =>
+      findTranslatableBlocks(document, profile?.regions ?? [])
+        .filter((block) => shouldTranslate(block, target));
+    let queue = collect();
+    if (queue.length > 0 && !profile) {
+      await learnProfile();
+      if (run !== runId) return;
+      queue = collect();
+    }
+    if (queue.length === 0) {
+      setStatus({
+        state: pageIsTarget ? 'already-target' : 'idle',
+        translated: 0,
+        total: 0,
+        message: pageIsTarget ? 'このページは翻訳先の言語です' : '翻訳できるテキストがありません',
+      });
       return;
     }
 
-    const siteProfile = await ensureProfile();
-    if (run !== runId) return;
-    const blocks = findTranslatableBlocks(document, siteProfile?.regions ?? []);
-    const queue = blocks.filter((block) => shouldTranslate(block, target));
     setStatus({ state: 'translating', translated: 0, total: queue.length });
     let cursor = 0;
     const workers = Array.from(
@@ -199,11 +220,13 @@ function shouldTranslate(block: Element, target: string): boolean {
   if (isExcludedElement(block)) return false;
   const text = blockText(block);
   if (text.length < (settings?.shortTextMin ?? 2)) return false;
+  if (!/\p{L}/u.test(text)) return false;
   if (isLikelyTargetBlock(text, target, pageLang)) return false;
   return true;
 }
 
 async function translateBlock(block: Element, target: string, index: number, run: number): Promise<void> {
+  const text = blockText(block);
   const serialized = serializeInline(Array.from(block.childNodes));
   if (!serialized.ok || serialized.markdown.trim() === '') return;
   try {
@@ -212,7 +235,7 @@ async function translateBlock(block: Element, target: string, index: number, run
       request: {
         text: serialized.markdown,
         context: contextFor(block),
-        sourceLang: pageLang || undefined,
+        sourceLang: blockSourceLang(text, pageLang),
         targetLang: target,
         form: target === 'ja' ? settings?.form : undefined,
       },
@@ -432,7 +455,6 @@ function startPicker(): void {
     const targetElement = selected;
     cleanup();
     const currentProfile = await ensureProfile();
-    if (!currentProfile) return;
     const rule: RegionRule = {
       selector: stableSelector(targetElement),
       action,

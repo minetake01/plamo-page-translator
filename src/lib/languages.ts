@@ -121,10 +121,47 @@ export function isProbablyTarget(text: string, target: string): boolean {
   return false;
 }
 
+const LATIN_SCRIPT_LANGUAGES = new Set([
+  'en', 'de', 'es', 'fr', 'it', 'pt', 'nl', 'pl', 'tr', 'vi', 'id', 'ms',
+  'sw', 'tl', 'ceb', 'jv', 'az', 'hr', 'sk', 'sl', 'lt', 'lv', 'et', 'eu', 'ca',
+]);
+
+export function isLatinLanguage(language: string): boolean {
+  return LATIN_SCRIPT_LANGUAGES.has(normalizeLanguage(language) ?? language);
+}
+
 export function isLikelyTargetBlock(text: string, target: string, pageLang?: string): boolean {
   const normalized = normalizeLanguage(target) ?? target;
   if (isProbablyTarget(text, normalized)) return true;
-  if (normalized !== 'en' && detectScriptLanguage(text) === normalized) return true;
-  if (pageLang === normalized && !detectScriptLanguage(text)) return true;
-  return false;
+
+  const script = detectScriptLanguage(text);
+  if (!script) return pageLang === normalized;
+  if (script === 'zh-hans') {
+    // Kanji-only text cannot be split into Japanese and Chinese by script.
+    if (pageLang === 'ja' || pageLang === 'zh-hans' || pageLang === 'zh-hant') {
+      return pageLang === normalized;
+    }
+    return normalized === 'zh-hans' || normalized === 'zh-hant';
+  }
+  if (script === 'en') {
+    // Latin script is shared by many languages. Translate when the page language
+    // differs from the target, otherwise treat the block as the target.
+    if (!isLatinLanguage(normalized)) return false;
+    if (!pageLang) return false;
+    if (isLatinLanguage(pageLang)) return pageLang === normalized;
+    return true;
+  }
+  return script === normalized;
+}
+
+export function blockSourceLang(text: string, pageLang?: string): string | undefined {
+  const script = detectScriptLanguage(text);
+  if (!script) return pageLang;
+  if (script === 'zh-hans') return pageLang === 'ja' ? 'ja' : script;
+  if (script === 'en') {
+    // Latin text can be any Western language; only trust the page language when
+    // it is Latin, otherwise let PLaMo detect the source.
+    return pageLang && isLatinLanguage(pageLang) ? pageLang : undefined;
+  }
+  return script;
 }

@@ -79,7 +79,7 @@
 | `local-inline` | ローカル fixture | `fixtures/inline.html` | リンク/強調/コード/画像/br が壊れない |
 | `local-markdown` | ローカル fixture | `fixtures/markdown.html` | Markdown 化、URL プレースホルダ、`*`/`[` のリテラル、span フォールバック |
 | `local-lang-mismatch` | ローカル fixture | `fixtures/lang-mismatch.html` | `lang=en` でも日本語本文は翻訳しない |
-| `local-mixed` | ローカル fixture | `fixtures/mixed.html` | 日本語ページ内の英語引用の扱い |
+| `local-mixed` | ローカル fixture | `fixtures/mixed.html` | 日本語ページ内の英語ブロックだけを翻訳し、日本語は原文のまま |
 | `local-tabs` | ローカル fixture | `fixtures/tabs.html` | タブ/ファイル名が翻訳されない |
 | `local-dynamic` | ローカル fixture | `fixtures/dynamic.html` | 1 秒後の追加段落を翻訳 |
 | `local-shadow` | ローカル fixture | `fixtures/shadow.html` | open Shadow DOM を翻訳、closed は対象外 |

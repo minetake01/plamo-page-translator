@@ -64,6 +64,12 @@ const server = createServer(async (request, response) => {
     response.end(html);
     return;
   }
+  if (pathname === '/mixed.html') {
+    const html = await readFile(join(root, 'test', 'fixtures', 'mixed.html'), 'utf8');
+    response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    response.end(html);
+    return;
+  }
   response.writeHead(404);
   response.end('not found');
 });
@@ -162,6 +168,28 @@ try {
   }));
   console.log(JSON.stringify({ japanese }, null, 2));
   await page.screenshot({ path: join(artifacts, 'japanese-after.png'), fullPage: true });
+
+  await page.goto(`http://127.0.0.1:${port}/mixed.html`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.documentElement.dataset.plamoState === 'done', null, { timeout: 45_000 });
+  const mixed = await page.evaluate(() => ({
+    state: document.documentElement.dataset.plamoState,
+    pageLang: JSON.parse(document.documentElement.dataset.plamoStats ?? '{}').pageLang,
+    japaneseHeading: document.querySelector('main > h1')?.textContent,
+    japaneseNote: document.querySelector('main > p')?.textContent,
+    englishHeading: document.querySelector('article h2')?.textContent,
+    englishParagraph: document.querySelector('article p')?.textContent,
+    japaneseComment: document.querySelectorAll('section p')[1]?.textContent,
+  }));
+  console.log(JSON.stringify({ mixed }, null, 2));
+  await page.screenshot({ path: join(artifacts, 'mixed-after.png'), fullPage: true });
+  const mixedOk = mixed.japaneseHeading === '海外の掲示板から'
+    && mixed.japaneseNote?.startsWith('このページでは')
+    && mixed.englishHeading?.startsWith('翻訳済み: ')
+    && mixed.englishParagraph?.startsWith('翻訳済み: ')
+    && mixed.japaneseComment === 'これは日本語のコメントです。翻訳しないでください。';
+  if (!mixedOk) {
+    throw new Error(`mixed language page was not handled as expected: ${JSON.stringify(mixed)}`);
+  }
 
   const siteOrigin = `http://127.0.0.1:${port}`;
   const setSettings = (patch) => worker.evaluate(async (settingsPatch) => {
