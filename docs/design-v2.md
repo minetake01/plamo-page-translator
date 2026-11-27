@@ -1508,7 +1508,7 @@ type DecisionAnswer =
 - Zen の設定で署名無効化は推奨しない（更新・安全のため）。
 - 検証コマンドの例:
   ```powershell
-  pnpm wxt build -b firefox
+  pnpm build
   npx web-ext lint --source-dir .output/firefox-mv3
   npx web-ext run --source-dir .output/firefox-mv3 --firefox="C:\Program Files\Zen Browser\zen.exe"
   ```

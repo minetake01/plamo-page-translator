@@ -74,8 +74,8 @@ export function chooseMarkers(source: string): Markers | undefined {
 export function escapeMarkdown(text: string, markers?: Markers): string {
   let escaped = text.replace(/[\\*_[\]`~]/g, '\\$&');
   const open = markers?.open.charAt(0);
-  if (open && MARKDOWN_SPECIALS.indexOf(open) < 0) {
-    escaped = escaped.split(open).join(`\\${open}`);
+  if (open && !MARKDOWN_SPECIALS.includes(open)) {
+    escaped = escaped.replaceAll(open, `\\${open}`);
   }
   return escaped;
 }

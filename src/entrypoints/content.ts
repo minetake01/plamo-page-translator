@@ -5,6 +5,7 @@ import {
   effectiveAction,
   findTranslatableUnits,
   isExcludedElement,
+  needsDecision,
   pageOptOut,
   pageScope,
   stableSelector,
@@ -38,8 +39,15 @@ let applied: MarkdownState[] = [];
 const ownNodes = new Set<Node>();
 let observer: MutationObserver | null = null;
 let observerTimer: number | undefined;
-let lastUrl = location.href.split('#')[0] ?? location.href;
+let lastUrl = currentUrl();
 let picker: (() => void) | null = null;
+
+/** The document address ignoring a fragment, which only moves the viewport. */
+function currentUrl(): string {
+  const url = new URL(location.href);
+  url.hash = '';
+  return url.href;
+}
 
 function setStatus(next: Status): void {
   status = next;
@@ -121,7 +129,7 @@ function matchProfile(): Promise<SiteProfile | null> {
 async function classifyWithGemini(regions: RegionInfo[]): Promise<{ regions: RegionInfo[]; answered: Set<string> }> {
   const answered = new Set<string>();
   if (!settings?.geminiEnabled || !settings.geminiApiKey) return { regions, answered };
-  const decision = regions.filter((region) => region.confidence < 0.85 || region.mixed || region.action === 'descend').slice(0, 30);
+  const decision = regions.filter(needsDecision).slice(0, 30);
   if (decision.length === 0) return { regions, answered };
   let image: string | undefined;
   if (settings.geminiScreenshot) {
@@ -400,12 +408,10 @@ function delay(ms: number): Promise<void> {
 }
 
 async function loadImage(src: string): Promise<HTMLImageElement> {
-  return new Promise((resolve, reject) => {
-    const image = new Image();
-    image.onload = () => resolve(image);
-    image.onerror = () => reject(new Error('image load failed'));
-    image.src = src;
-  });
+  const image = new Image();
+  image.src = src;
+  await image.decode();
+  return image;
 }
 
 async function captureFullPage(regions: RegionInfo[]): Promise<string | undefined> {
@@ -630,7 +636,7 @@ browser.storage.onChanged.addListener((changes, area) => {
 });
 
 window.setInterval(() => {
-  const url = location.href.split('#')[0] ?? location.href;
+  const url = currentUrl();
   if (url === lastUrl) return;
   lastUrl = url;
   // A single-page navigation keeps the document, so the translated units stay restorable.

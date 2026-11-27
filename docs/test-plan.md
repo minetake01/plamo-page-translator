@@ -348,7 +348,7 @@ pnpm test:e2e -- --live-gemini --max-rpm 20
 ### 8.1 開発
 
 ```powershell
-pnpm wxt build -b firefox
+pnpm build
 npx web-ext run --source-dir .output/firefox-mv3 --firefox="C:\Program Files\Zen Browser\zen.exe"
 ```
 

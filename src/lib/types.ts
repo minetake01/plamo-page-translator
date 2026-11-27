@@ -1,8 +1,12 @@
 export type Protocol = 'plamo' | 'openai-chat';
 
+export type TranslationForm = 'polite' | 'plain';
+
 export type RegionAction = 'translate' | 'skip' | 'labels_only' | 'descend';
 
 export type SitePolicy = 'always' | 'never';
+
+export type ViewportClass = 'narrow' | 'wide';
 
 export interface Settings {
   protocol: Protocol;
@@ -10,7 +14,7 @@ export interface Settings {
   model: string;
   apiKey: string;
   targetLang: string;
-  form: 'polite' | 'plain';
+  form: TranslationForm;
   autoTranslate: boolean;
   sitePolicies: Record<string, SitePolicy>;
   timeoutMs: number;
@@ -30,7 +34,7 @@ export interface TranslationRequest {
   context?: string;
   sourceLang?: string;
   targetLang: string;
-  form?: 'polite' | 'plain';
+  form?: TranslationForm;
   glossary?: Array<{ source: string; target: string }>;
 }
 
@@ -62,7 +66,7 @@ export interface SiteProfile {
   id: string;
   origin: string;
   pathPattern: string;
-  viewportClass: 'narrow' | 'wide';
+  viewportClass: ViewportClass;
   skeletonHash: string;
   features: number[];
   pageLang?: string;

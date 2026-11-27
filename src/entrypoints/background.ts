@@ -24,7 +24,7 @@ async function saveProfiles(profiles: SiteProfile[]): Promise<void> {
   await browser.storage.local.set({ [PROFILE_KEY]: profiles.slice(0, 200) });
 }
 
-async function handle(message: Message, sender: { tab?: { windowId?: number } }): Promise<Response> {
+async function handle(message: Message, sender: Browser.runtime.MessageSender): Promise<Response> {
   try {
     switch (message.type) {
       case 'settings:get':
@@ -123,7 +123,7 @@ async function handle(message: Message, sender: { tab?: { windowId?: number } })
 }
 
 export default defineBackground(() => {
-  browser.runtime.onMessage.addListener((message, sender) => handle(message as Message, sender as { tab?: { windowId?: number } }));
+  browser.runtime.onMessage.addListener((message, sender) => handle(message as Message, sender));
 
   browser.commands.onCommand.addListener(async (command) => {
     if (command !== 'toggle-translation') return;

@@ -15,18 +15,17 @@ const ACTION_CRITERIA = {
 
 export class GeminiError extends Error {
   override name = 'GeminiError';
-  constructor(readonly status: number, message: string) {
-    super(message);
-  }
-}
+  readonly status: number;
 
-function endpoint(settings: Settings): string {
-  return settings.geminiEndpoint.replace(/\/+$/, '');
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
 }
 
 async function post(settings: Settings, body: unknown): Promise<Record<string, unknown>> {
   if (!settings.geminiApiKey) throw new GeminiError(0, 'Gemini API key is not configured');
-  const response = await fetch(endpoint(settings), {
+  const response = await fetch(settings.geminiEndpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',

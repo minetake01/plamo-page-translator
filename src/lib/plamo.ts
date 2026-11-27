@@ -17,8 +17,11 @@ export type TranslationErrorCode =
 
 export class TranslationError extends Error {
   override name = 'TranslationError';
-  constructor(readonly code: TranslationErrorCode, message: string) {
+  readonly code: TranslationErrorCode;
+
+  constructor(code: TranslationErrorCode, message: string) {
     super(message);
+    this.code = code;
   }
 }
 
@@ -63,32 +66,12 @@ export async function translateText(
 ): Promise<string> {
   const timeout = AbortSignal.timeout(settings.timeoutMs);
   const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const endpoint = settings.endpoint.replace(/\/+$/, '');
-  const url = settings.protocol === 'plamo' ? `${endpoint}/completions` : `${endpoint}/chat/completions`;
+  const url = settings.protocol === 'plamo'
+    ? `${settings.endpoint}/completions`
+    : `${settings.endpoint}/chat/completions`;
   const body = settings.protocol === 'plamo'
-    ? plamoBody(
-        {
-          text: request.text,
-          targetLang: request.targetLang,
-          sourceLang: request.sourceLang,
-          form: request.form,
-          context: request.context,
-          glossary: request.glossary,
-        },
-        settings.model,
-        settings.addSpecialTokens,
-      )
-    : openaiBody(
-        {
-          text: request.text,
-          targetLang: request.targetLang,
-          sourceLang: request.sourceLang,
-          form: request.form,
-          context: request.context,
-          glossary: request.glossary,
-        },
-        settings.model,
-      );
+    ? plamoBody(request, settings.model, settings.addSpecialTokens)
+    : openaiBody(request, settings.model);
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (settings.protocol === 'openai-chat' && settings.apiKey) {
     headers.Authorization = `Bearer ${settings.apiKey}`;
@@ -102,10 +85,10 @@ export async function translateText(
       body: JSON.stringify(body),
       signal: combined,
     });
-  } catch (error) {
+  } catch {
     if (signal?.aborted) throw new TranslationError('aborted', 'translation aborted');
     if (timeout.aborted) throw new TranslationError('timeout', 'translation timed out');
-    throw new TranslationError('unavailable', `cannot reach ${endpoint}`);
+    throw new TranslationError('unavailable', `cannot reach ${settings.endpoint}`);
   }
   if (!response.ok) {
     throw new TranslationError('http', `translation server returned HTTP ${response.status}`);
@@ -127,9 +110,8 @@ export async function translateText(
 }
 
 export async function probe(settings: Settings): Promise<{ ok: boolean; models: string[] }> {
-  const endpoint = settings.endpoint.replace(/\/+$/, '');
   try {
-    const response = await fetch(`${endpoint}/models`, {
+    const response = await fetch(`${settings.endpoint}/models`, {
       signal: AbortSignal.timeout(Math.min(settings.timeoutMs, 5_000)),
     });
     if (!response.ok) return { ok: false, models: [] };

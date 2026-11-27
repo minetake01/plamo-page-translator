@@ -2,7 +2,11 @@ import { LANGUAGES } from '../../lib/languages';
 import { send } from '../../lib/messages';
 import type { Settings } from '../../lib/types';
 
-const $ = <T extends HTMLElement>(selector: string): T => document.querySelector<T>(selector)!;
+const $ = <T extends HTMLElement>(selector: string): T => {
+  const element = document.querySelector<T>(selector);
+  if (!element) throw new Error(`missing element: ${selector}`);
+  return element;
+};
 
 const protocol = $<HTMLSelectElement>('#protocol');
 const endpoint = $<HTMLInputElement>('#endpoint');

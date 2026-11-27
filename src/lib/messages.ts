@@ -4,6 +4,7 @@ import type {
   Settings,
   SiteProfile,
   TranslationRequest,
+  ViewportClass,
 } from './types';
 
 export type Message =
@@ -25,7 +26,7 @@ export type Message =
   | { type: 'probe' }
   | {
       type: 'profile:match';
-      query: { origin: string; path: string; hash: string; features: number[]; viewport: 'narrow' | 'wide' };
+      query: { origin: string; path: string; hash: string; features: number[]; viewport: ViewportClass };
     }
   | {
       type: 'profile:save';
@@ -52,7 +53,8 @@ export function isResponse(value: unknown): value is Response {
 }
 
 export async function send<T>(message: Message): Promise<T> {
-  const response = await browser.runtime.sendMessage(message) as Response<T>;
+  const response: unknown = await browser.runtime.sendMessage(message);
+  if (!isResponse(response)) throw new Error('invalid response from the background service');
   if (!response.ok) throw new Error(response.error);
-  return response.data;
+  return response.data as T;
 }

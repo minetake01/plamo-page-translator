@@ -27,6 +27,12 @@ function isSitePolicy(value: unknown): value is SitePolicy {
   return value === 'always' || value === 'never';
 }
 
+function normalizeEndpoint(value: unknown, fallback: string): string {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim().replace(/\/+$/, '');
+  return trimmed === '' ? fallback : trimmed;
+}
+
 export function mergeSettings(raw: unknown): Settings {
   if (typeof raw !== 'object' || raw === null) return { ...DEFAULT_SETTINGS, sitePolicies: {} };
   const value = raw as Partial<Settings>;
@@ -44,10 +50,8 @@ export function mergeSettings(raw: unknown): Settings {
   if (merged.protocol !== 'plamo' && merged.protocol !== 'openai-chat') {
     merged.protocol = DEFAULT_SETTINGS.protocol;
   }
-  if (typeof merged.endpoint !== 'string' || merged.endpoint.trim() === '') {
-    merged.endpoint = DEFAULT_SETTINGS.endpoint;
-  }
-  merged.endpoint = merged.endpoint.replace(/\/+$/, '');
+  merged.endpoint = normalizeEndpoint(merged.endpoint, DEFAULT_SETTINGS.endpoint);
+  merged.geminiEndpoint = normalizeEndpoint(merged.geminiEndpoint, DEFAULT_SETTINGS.geminiEndpoint);
   if (typeof merged.model !== 'string' || merged.model.trim() === '') {
     merged.model = DEFAULT_SETTINGS.model;
   }
@@ -77,12 +81,4 @@ export function shouldAutoTranslate(settings: Settings, origin: string): boolean
   if (policy === 'always') return true;
   if (policy === 'never') return false;
   return settings.autoTranslate;
-}
-
-export function originOf(url: string): string {
-  try {
-    return new URL(url).origin;
-  } catch {
-    return url;
-  }
 }

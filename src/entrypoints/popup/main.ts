@@ -7,11 +7,17 @@ let settings: Settings;
 let tabId: number | undefined;
 let origin = '';
 
-const target = document.querySelector<HTMLSelectElement>('#target')!;
-const status = document.querySelector<HTMLParagraphElement>('#status')!;
-const badge = document.querySelector<HTMLSpanElement>('#badge')!;
-const serverStatus = document.querySelector<HTMLParagraphElement>('#server-status')!;
-const policyField = document.querySelector<HTMLFieldSetElement>('#site-policy')!;
+const $ = <T extends HTMLElement>(selector: string): T => {
+  const element = document.querySelector<T>(selector);
+  if (!element) throw new Error(`missing element: ${selector}`);
+  return element;
+};
+
+const target = $<HTMLSelectElement>('#target');
+const status = $<HTMLParagraphElement>('#status');
+const badge = $<HTMLSpanElement>('#badge');
+const serverStatus = $<HTMLParagraphElement>('#server-status');
+const policyField = $<HTMLFieldSetElement>('#site-policy');
 const policyInputs = Array.from(document.querySelectorAll<HTMLInputElement>('input[name="site-policy"]'));
 
 for (const language of LANGUAGES) {
@@ -31,17 +37,28 @@ function renderPolicy(): void {
   for (const input of policyInputs) input.checked = input.value === policy;
 }
 
+function badgeLabel(next: Status): string {
+  switch (next.state) {
+    case 'translating': return `${next.translated}/${next.total}`;
+    case 'done': return '完了';
+    case 'error': return 'エラー';
+    default: return '—';
+  }
+}
+
+function statusLabel(next: Status): string {
+  switch (next.state) {
+    case 'translating': return `翻訳中… ${next.translated}/${next.total}`;
+    case 'done': return `翻訳しました（${next.translated} ブロック）`;
+    case 'already-target': return 'このページは翻訳先の言語です';
+    default: return '待機中';
+  }
+}
+
 function renderStatus(next: Status): void {
   badge.dataset.state = next.state;
-  badge.textContent = next.state === 'translating'
-    ? `${next.translated}/${next.total}`
-    : next.state === 'done' ? '完了' : next.state === 'error' ? 'エラー' : '—';
-  status.textContent = next.message
-    ?? (next.state === 'translating'
-      ? `翻訳中… ${next.translated}/${next.total}`
-      : next.state === 'done' ? `翻訳しました（${next.translated} ブロック）`
-        : next.state === 'already-target' ? 'このページは翻訳先の言語です'
-          : '待機中');
+  badge.textContent = badgeLabel(next);
+  status.textContent = next.message ?? statusLabel(next);
 }
 
 async function save(): Promise<void> {

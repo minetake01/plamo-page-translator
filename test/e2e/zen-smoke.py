@@ -35,7 +35,7 @@ options.set_preference("extensions.enabledScopes", 15)
 driver = None
 try:
     driver = webdriver.Firefox(options=options, service=Service(geckodriver))
-    driver.install_addon(xpi, temporary=True)
+    driver.install_web_extension(xpi, permanent=False)
     driver.get(url)
     deadline = time.time() + 40
     text = ""

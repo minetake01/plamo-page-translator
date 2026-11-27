@@ -1,3 +1,5 @@
+import type { TranslationRequest } from './types';
+
 export const PROMPT_REVISION = 'pfml3-v1';
 
 export const STOP = ['<|plamo:tag|>', '<|plamo:bos|>'];
@@ -9,16 +11,7 @@ export function sanitizeText(text: string): string {
     .replace(/\r\n?/g, '\n');
 }
 
-export interface PromptInput {
-  text: string;
-  targetLang: string;
-  sourceLang?: string;
-  form?: 'polite' | 'plain';
-  context?: string;
-  glossary?: Array<{ source: string; target: string }>;
-}
-
-export function pfml3Prompt(input: PromptInput): string {
+export function pfml3Prompt(input: TranslationRequest): string {
   let prompt = '<|plamo:tag|>dataset<|plamo:msg|>translation';
   const context = input.context ? sanitizeText(input.context).trim() : '';
   if (context) prompt += `<|plamo:tag|>context<|plamo:msg|>${context}`;
@@ -42,7 +35,7 @@ export function maxOutputTokens(text: string): number {
   return Math.max(256, Math.min(2_048, Math.ceil(text.length * 0.8) + 128));
 }
 
-export function plamoBody(input: PromptInput, model: string, addSpecialTokens = true): Record<string, unknown> {
+export function plamoBody(input: TranslationRequest, model: string, addSpecialTokens = true): Record<string, unknown> {
   return {
     model,
     prompt: pfml3Prompt(input),
@@ -53,7 +46,7 @@ export function plamoBody(input: PromptInput, model: string, addSpecialTokens = 
   };
 }
 
-export function openaiMessages(input: PromptInput): Array<{ role: string; content: string }> {
+export function openaiMessages(input: TranslationRequest): Array<{ role: 'system' | 'user'; content: string }> {
   const context = input.context?.trim();
   const system = [
     'You are a translation engine.',
@@ -70,7 +63,7 @@ export function openaiMessages(input: PromptInput): Array<{ role: string; conten
   ];
 }
 
-export function openaiBody(input: PromptInput, model: string): Record<string, unknown> {
+export function openaiBody(input: TranslationRequest, model: string): Record<string, unknown> {
   return {
     model,
     messages: openaiMessages(input),

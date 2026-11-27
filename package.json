@@ -13,24 +13,29 @@
   "version": "0.1.0",
   "license": "MIT",
   "type": "module",
+  "packageManager": "pnpm@11.25.0",
+  "engines": {
+    "node": ">=24.0.0"
+  },
   "scripts": {
     "dev": "wxt -b firefox --mv3",
     "dev:chrome": "wxt -b chrome --mv3",
-    "build": "node scripts/build.mjs firefox",
-    "build:chrome": "node scripts/build.mjs chrome",
-    "zip": "wxt zip -b firefox --mv3",
+    "build": "node scripts/wxt.ts build firefox",
+    "build:chrome": "node scripts/wxt.ts build chrome",
+    "zip": "node scripts/wxt.ts zip firefox",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:e2e": "node test/e2e/smoke.mjs",
     "test:e2e:regressions": "node test/e2e/regressions.mjs",
-    "types": "node scripts/prepare.mjs"
+    "typecheck": "tsc --noEmit",
+    "types": "node scripts/wxt.ts prepare"
   },
   "devDependencies": {
-    "happy-dom": "^20.11.2",
+    "happy-dom": "^21.0.4",
     "playwright-core": "^1.65.1",
-    "typescript": "^5.9.3",
+    "typescript": "^7.0.2",
     "vite": "^8.1.5",
-    "vitest": "^4.1.10",
+    "vitest": "^5.1.2",
     "web-ext": "^10.5.0",
     "wxt": "^0.21.3"
   }

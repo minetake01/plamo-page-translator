@@ -1,4 +1,4 @@
-import type { SiteProfile } from './types';
+import type { SiteProfile, ViewportClass } from './types';
 
 const TAGS = [
   'div', 'span', 'p', 'a', 'ul', 'ol', 'li', 'section', 'article', 'main',
@@ -83,7 +83,7 @@ export function pathPattern(url: string): string {
   }
 }
 
-export function viewportClass(): 'narrow' | 'wide' {
+export function viewportClass(): ViewportClass {
   return window.innerWidth < 900 ? 'narrow' : 'wide';
 }
 
@@ -92,7 +92,7 @@ export interface ProfileQuery {
   path: string;
   hash: string;
   features: number[];
-  viewport: 'narrow' | 'wide';
+  viewport: ViewportClass;
 }
 
 export function bestProfile(profiles: SiteProfile[], query: ProfileQuery): SiteProfile | undefined {

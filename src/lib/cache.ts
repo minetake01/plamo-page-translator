@@ -1,3 +1,4 @@
+import { PROMPT_REVISION } from './prompt';
 import { hashString } from './profile';
 import type { Settings, TranslationRequest } from './types';
 
@@ -28,6 +29,8 @@ async function load(): Promise<Map<string, string>> {
 
 export function translationKey(settings: Settings, request: TranslationRequest): string {
   return hashString(JSON.stringify([
+    // A prompt edit changes the revision, which retires every translation it produced.
+    PROMPT_REVISION,
     settings.protocol,
     settings.model,
     request.targetLang,

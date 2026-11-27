@@ -26,9 +26,12 @@ Firefox（Zen）/ Chrome 拡張。MVP 実装。
 
 ## セットアップ
 
+Node 24 以降と pnpm 11 を使う。
+
 ```powershell
 pnpm install
-pnpm types          # .wxt の型を生成（IDE 用）
+pnpm types          # .wxt の型を生成（IDE / typecheck 用）
+pnpm typecheck      # tsc --noEmit
 pnpm build          # Firefox
 pnpm build:chrome   # Chrome
 pnpm test           # unit tests
@@ -42,7 +45,8 @@ pnpm test:e2e       # Chrome + real PLaMo + mock Gemini
 - Chrome は `chrome://extensions` で `.output/chrome-mv3` を読み込み。
 - `pnpm test:e2e` は Playwright の Chromium を使う。未導入なら
   `pnpm exec playwright-core install chromium` を 1 回実行する。
-- ビルドは WXT 0.21 の TTY 待ちを避けるため `scripts/build.mjs` 経由。
+- ビルドは `scripts/wxt.ts`（WXT の API 呼び出し）経由。WXT 0.21 はワンショット後も
+  ハンドルを残すため、スクリプトが明示的に終了する。
 
 ### Zen のスモーク
 
@@ -79,7 +83,7 @@ plamo-page-translator/
 │  └─ e2e/
 │     ├─ smoke.mjs        # Chrome + mock Gemini
 │     └─ zen-smoke.py     # Zen + Selenium
-├─ scripts/build.mjs      # WXT の TTY 待ちを避けるビルドラッパー
+├─ scripts/wxt.ts         # WXT API を呼ぶビルド・型生成・ZIP
 ├─ docs/                  # 設計・テスト計画
 └─ artifacts/
    ├─ gemini-region-test/ # 注釈付き画像（合成・実生成）
