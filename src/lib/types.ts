@@ -38,13 +38,27 @@ export interface TranslationRequest {
   glossary?: Array<{ source: string; target: string }>;
 }
 
+/** x, y, width, height in viewport coordinates at collection time. */
+export type Box = [number, number, number, number];
+
+/**
+ * What a rule applies to. A selector may match many elements (the same part of every
+ * item in a list); a column is resolved through the table grid so spans are honored.
+ */
+export type RegionTarget =
+  | { kind: 'selector'; selector: string }
+  | { kind: 'column'; table: string; column: number };
+
 export interface RegionInfo {
   id: string;
-  selector: string;
+  target: RegionTarget;
   tag: string;
   role?: string;
   level: number;
-  box: [number, number, number, number];
+  /** One box per outlined occurrence; a repeated part is outlined on each item. */
+  boxes: Box[];
+  /** How the region spans a repeated structure, e.g. a table column. */
+  repeat?: string;
   text: string;
   linkDensity: number;
   codeDensity: number;
@@ -54,7 +68,7 @@ export interface RegionInfo {
 }
 
 export interface RegionRule {
-  selector: string;
+  target: RegionTarget;
   action: RegionAction;
   source: 'manual' | 'gemini' | 'heuristic';
   confidence: number;

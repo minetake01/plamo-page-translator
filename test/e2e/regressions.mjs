@@ -1,6 +1,6 @@
 import { chromium } from 'playwright-core';
 import { createServer } from 'node:http';
-import { readFile, rm } from 'node:fs/promises';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
  * - content rendered after load is translated
  * - "restore" sticks across DOM churn, hash changes and history.pushState
  * - a manual skip rule wins inside a translate region
+ * - a table column and the same part of every list item are judged as their own regions
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -22,7 +23,11 @@ const fixtures = join(root, 'test', 'fixtures');
 const profileDir = join(root, '.output', 'regressions-profile');
 const plamoEndpoint = process.env.PLAMO_ENDPOINT ?? 'http://127.0.0.1:45871/v1';
 
-const pages = ['wrapped.html', 'chrome.html', 'kanji-only.html', 'dynamic.html', 'article.html', 'ticker.html'];
+const pages = ['wrapped.html', 'chrome.html', 'kanji-only.html', 'dynamic.html', 'article.html', 'ticker.html', 'repeated.html'];
+const artifacts = join(root, 'artifacts', 'e2e');
+await mkdir(artifacts, { recursive: true });
+/** The last region request, so the test can see what the judgement model was asked. */
+let decision = null;
 const ticker = `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Live blog</title></head><body><main>
 <h1>Live coverage of the launch</h1>
 <p>The rocket launch is scheduled for this afternoon and the crew is ready.</p>
@@ -32,6 +37,23 @@ const ticker = `<!doctype html><html lang="en"><head><meta charset="utf-8"><titl
 
 const server = createServer(async (request, response) => {
   const pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname;
+  if (pathname === '/decisions' && request.method === 'POST') {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    const image = (body.input ?? []).find((part) => part?.type === 'image');
+    if (image?.data) await writeFile(join(artifacts, 'repeated-gemini-input.jpg'), Buffer.from(image.data, 'base64'));
+    decision = body;
+    // File names (column 1) and build stamps are chrome; everything else is content.
+    const answers = Object.fromEntries(Object.entries(body.questions ?? {}).map(([id, question]) => {
+      const text = question.instructions ?? '';
+      const skip = text.includes('column 1 of') || text.includes('span.stamp');
+      return [id, { type: 'choice', choice: skip ? 'skip' : 'translate', confidence: 0.95, probabilities: {} }];
+    }));
+    response.writeHead(200, { 'content-type': 'application/json' });
+    response.end(JSON.stringify({ answers }));
+    return;
+  }
   if (pathname === '/ticker.html') {
     response.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     response.end(ticker);
@@ -168,12 +190,44 @@ try {
     const key = 'plamo-profiles';
     const stored = await chrome.storage.local.get(key);
     const profile = stored[key].find((candidate) => candidate.pathPattern === '/wrapped.html');
-    profile.regions.unshift({ selector: '#wrapped', action: 'skip', source: 'manual', confidence: 1, scope: 'profile' });
+    profile.regions.unshift({ target: { kind: 'selector', selector: '#wrapped' }, action: 'skip', source: 'manual', confidence: 1, scope: 'profile' });
     await chrome.storage.local.set({ [key]: stored[key] });
   });
   await load('wrapped.html');
   check('picker: skip rule keeps the source', await text('#wrapped'), sources.wrapped);
   checkNot('picker: neighbours still translated', await text('#inner'), sources.inner);
+
+  // 8. Repeated structures are split into a region per column / per shared part.
+  await worker.evaluate(async (endpoint) => {
+    const key = 'plamo-settings';
+    const current = await chrome.storage.local.get(key);
+    await chrome.storage.local.set({ [key]: { ...current[key], geminiEnabled: true, geminiApiKey: 'test', geminiEndpoint: endpoint, geminiScreenshot: true } });
+  }, `${base}/decisions`);
+  await load('repeated.html');
+  await page.screenshot({ path: join(artifacts, 'repeated-after.png'), fullPage: true });
+  const questions = Object.values(decision?.questions ?? {}).map((question) => question.instructions);
+  check('repeated: a question per table column', questions.filter((text) => text.includes(' of 2 in a table')).length, 2);
+  check('repeated: a question per list part', questions.filter((text) => text.includes('repeated <li> items')).length, 2);
+  const cells = await page.evaluate(() => Array.from(document.querySelectorAll('#files tbody tr')).map((row) => Array.from(row.cells).map((cell) => cell.textContent.trim())));
+  check('repeated: file name column kept', cells.map((row) => row[0]), ['acme-cli-linux.tar.gz', 'acme-cli-macos.zip', 'acme-agent.msi']);
+  check('repeated: description column translated', cells.every((row) => /[\u3040-\u30ff\u4e00-\u9fff]/.test(row[1])), true);
+  check('repeated: stamps kept', await page.evaluate(() => Array.from(document.querySelectorAll('.stamp')).map((e) => e.textContent.trim())), ['build 2026.11.3', 'build 2026.11.2', 'build 2026.11.1']);
+  check('repeated: titles translated', await page.evaluate(() => Array.from(document.querySelectorAll('#posts h3')).every((e) => /[\u3040-\u30ff\u4e00-\u9fff]/.test(e.textContent))), true);
+
+  // 9. The picker can widen a pick to its table column.
+  await toTab({ type: 'ui:restore' });
+  await toTab({ type: 'ui:pick' });
+  const description = page.locator('#files tbody tr:first-child td:nth-child(2)');
+  await description.hover();
+  await description.click();
+  await page.locator('button[data-scope="column"]').click();
+  await page.screenshot({ path: join(artifacts, 'repeated-picker-column.png') });
+  await page.locator('button[data-action="skip"]').click();
+  await waitState('done');
+  await page.waitForTimeout(1_500);
+  const afterPick = await page.evaluate(() => Array.from(document.querySelectorAll('#files tbody tr')).map((row) => row.cells[1].textContent.trim()));
+  check('picker: column skip keeps every description', afterPick, ['Command line tool for Linux servers', 'Command line tool for macOS laptops', 'Background agent for Windows machines']);
+  check('picker: rest still translated', /[\u3040-\u30ff]/.test(await text('h1')), true);
 
   check('no page errors', errors.length, 0);
 } finally {

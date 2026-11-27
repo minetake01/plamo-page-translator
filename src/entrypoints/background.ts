@@ -1,3 +1,4 @@
+import { targetKey } from '../lib/dom';
 import { cacheGet, cacheSet, clearCache, translationKey } from '../lib/cache';
 import { geminiClassifyRegions, geminiDetectLanguage } from '../lib/gemini';
 import { fail, ok, type Message, type Response } from '../lib/messages';
@@ -16,7 +17,8 @@ async function loadProfiles(): Promise<SiteProfile[]> {
     typeof profile === 'object' && profile !== null &&
     typeof (profile as SiteProfile).id === 'string' &&
     typeof (profile as SiteProfile).origin === 'string' &&
-    Array.isArray((profile as SiteProfile).regions),
+    Array.isArray((profile as SiteProfile).regions) &&
+    (profile as SiteProfile).regions.every((rule) => typeof rule?.target?.kind === 'string'),
   );
 }
 
@@ -100,7 +102,7 @@ async function handle(message: Message, sender: Browser.runtime.MessageSender): 
         if (!profile) throw new Error('profile not found');
         const rule: RegionRule = message.rule;
         const existing = profile.regions.findIndex(
-          (candidate) => candidate.selector === rule.selector && candidate.scope === rule.scope,
+          (candidate) => targetKey(candidate.target) === targetKey(rule.target) && candidate.scope === rule.scope,
         );
         if (existing >= 0) profile.regions[existing] = rule;
         else profile.regions.unshift(rule);

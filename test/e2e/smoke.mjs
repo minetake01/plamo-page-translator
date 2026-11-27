@@ -1,6 +1,6 @@
 import { chromium } from 'playwright-core';
 import { createServer } from 'node:http';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { mkdir } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -76,7 +76,10 @@ const server = createServer(async (request, response) => {
 await new Promise((resolvePromise) => server.listen(0, '127.0.0.1', resolvePromise));
 const port = server.address().port;
 
-const context = await chromium.launchPersistentContext(join(root, '.output', 'e2e-profile'), {
+// A reused profile keeps running the previous build's service worker.
+const profileDir = join(root, '.output', 'e2e-profile');
+await rm(profileDir, { recursive: true, force: true });
+const context = await chromium.launchPersistentContext(profileDir, {
   headless: false,
   viewport: { width: 1280, height: 900 },
   args: [

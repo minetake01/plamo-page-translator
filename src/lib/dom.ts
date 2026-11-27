@@ -1,4 +1,4 @@
-import type { RegionAction, RegionInfo, RegionRule } from './types';
+import type { Box, RegionAction, RegionInfo, RegionRule, RegionTarget } from './types';
 
 /**
  * Elements that are never translated and never descended into. An inline one is kept
@@ -117,6 +117,61 @@ export interface RuleIndex {
   forcedPaths: Set<Element>;
 }
 
+export function targetKey(target: RegionTarget): string {
+  return target.kind === 'selector'
+    ? `selector:${target.selector}`
+    : `column:${target.table}:${target.column}`;
+}
+
+function ownRows(table: Element): Element[] {
+  return Array.from(table.querySelectorAll('tr')).filter((row) => row.closest('table') === table);
+}
+
+function spanAttribute(cell: Element, name: 'colspan' | 'rowspan', rest: number): number {
+  const value = Number.parseInt(cell.getAttribute(name) ?? '1', 10);
+  if (name === 'rowspan' && value === 0) return rest;
+  return Number.isFinite(value) && value > 0 ? value : 1;
+}
+
+export interface TableColumns {
+  rows: number;
+  /** `columns[c]` holds the cells that occupy column c and no other column. */
+  columns: Element[][];
+}
+
+/**
+ * Lays the cells of a table out on its grid. A cell spanning several columns belongs to
+ * none of them: a rule for one column must not reach a header that also covers others.
+ */
+export function tableColumns(table: Element): TableColumns {
+  const rows = ownRows(table);
+  const occupied = rows.map(() => new Set<number>());
+  const columns: Element[][] = [];
+  rows.forEach((row, rowIndex) => {
+    let column = 0;
+    for (const cell of Array.from(row.children)) {
+      if (cell.localName !== 'td' && cell.localName !== 'th') continue;
+      while (occupied[rowIndex]?.has(column)) column += 1;
+      const colspan = spanAttribute(cell, 'colspan', 1);
+      const rowspan = spanAttribute(cell, 'rowspan', rows.length - rowIndex);
+      for (let r = rowIndex; r < Math.min(rows.length, rowIndex + rowspan); r += 1) {
+        for (let c = column; c < column + colspan; c += 1) occupied[r]?.add(c);
+      }
+      for (let c = columns.length; c < column + colspan; c += 1) columns.push([]);
+      if (colspan === 1) columns[column]?.push(cell);
+      column += colspan;
+    }
+  });
+  return { rows: rows.length, columns };
+}
+
+export function resolveTarget(document: Document, target: RegionTarget): Element[] {
+  if (target.kind === 'selector') return Array.from(document.querySelectorAll(target.selector));
+  return Array.from(document.querySelectorAll(target.table))
+    .filter((element) => element.localName === 'table')
+    .flatMap((table) => tableColumns(table).columns[target.column] ?? []);
+}
+
 /**
  * Indexes the profile rules by element. The nearest ancestor with a rule decides, so a
  * manual `skip` inside a heuristic `translate` region still wins.
@@ -130,7 +185,7 @@ export function buildRuleIndex(document: Document, rules: RegionRule[]): RuleInd
   for (const rule of ordered) {
     let elements: Element[];
     try {
-      elements = Array.from(document.querySelectorAll(rule.selector));
+      elements = resolveTarget(document, rule.target);
     } catch {
       continue;
     }
@@ -415,54 +470,273 @@ export function contextFor(element: Element): string {
     .slice(0, 300);
 }
 
-function densityStats(element: Element): { box: [number, number, number, number]; linkDensity: number; codeDensity: number } {
-  let rect: DOMRect | undefined;
-  try {
-    rect = element.getBoundingClientRect();
-  } catch {
-    rect = undefined;
+function itemSignature(element: Element): string {
+  const classes = Array.from(element.classList)
+    .filter((name) => SELECTOR_CLASS.test(name))
+    .filter((name) => !SELECTOR_UNSTABLE_CLASS.test(name))
+    .sort()
+    .slice(0, 2);
+  return `${element.localName}${classes.map((name) => `.${name}`).join('')}`;
+}
+
+const LIST_TAGS = new Set(['ul', 'ol', 'dl', 'menu']);
+const MAX_CARD_TEXT = 300;
+const TABLE_STRUCTURE_TAGS = new Set(['table', 'thead', 'tbody', 'tfoot', 'tr', 'colgroup']);
+
+/**
+ * The children of `container` that repeat one shape, such as list items or cards. Table
+ * rows are left to `tableColumns`, which also understands cell spans.
+ */
+export function repeatedItems(container: Element): Element[] {
+  if (TABLE_STRUCTURE_TAGS.has(container.localName)) return [];
+  const children = Array.from(container.children);
+  const groups = new Map<string, Element[]>();
+  for (const child of children) {
+    const signature = itemSignature(child);
+    groups.set(signature, [...(groups.get(signature) ?? []), child]);
   }
-  const text = blockText(element);
-  const linkText = Array.from(element.querySelectorAll('a')).reduce((total, link) => total + (link.textContent ?? '').length, 0);
-  const codeText = Array.from(element.querySelectorAll('code, pre, kbd, samp, var')).reduce((total, code) => total + (code.textContent ?? '').length, 0);
-  const total = Math.max(1, text.length);
+  let items: Element[] = [];
+  for (const group of groups.values()) {
+    if (group.length > items.length) items = group;
+  }
+  const isList = LIST_TAGS.has(container.localName);
+  if (items.length < (isList ? 2 : 3) || items.length < children.length * 0.6) return [];
+  // Outside a list, only short items such as cards or rows repeat; the sections of an
+  // article share a tag too, but they are prose, not parts to tell apart.
+  if (!isList) {
+    const average = items.reduce((total, item) => total + blockText(item).length, 0) / items.length;
+    if (average > MAX_CARD_TEXT) return [];
+  }
+  return items;
+}
+
+export interface RepeatedScope {
+  target: RegionTarget;
+  /** Elements the target resolves to on this page. */
+  elements: Element[];
+}
+
+/**
+ * The same part in every item of the nearest repeated structure around `element`; the
+ * element itself when it is an item. Positions inside an item are kept, so "the date of
+ * each entry" does not also take the title.
+ */
+export function repeatedPartScope(element: Element): RepeatedScope | null {
+  const document = element.ownerDocument;
+  const path: string[] = [];
+  for (let item: Element | null = element; item && item !== document.body; item = item.parentElement) {
+    const container: Element | null = item.parentElement;
+    if (!container) return null;
+    if (repeatedItems(container).includes(item)) {
+      const selector = [`${stableSelector(container)} > ${itemSignature(item)}`, ...path].join(' > ');
+      const elements = Array.from(document.querySelectorAll(selector));
+      return elements.length >= 2 ? { target: { kind: 'selector', selector }, elements } : null;
+    }
+    path.unshift(selectorPart(item));
+  }
+  return null;
+}
+
+/** The table column of the cell around `element`; none for a cell that spans columns. */
+export function columnScope(element: Element): RepeatedScope | null {
+  const cell = element.closest('td, th');
+  const table = cell?.closest('table');
+  if (!cell || !table) return null;
+  const { columns } = tableColumns(table);
+  const column = columns.findIndex((cells) => cells.includes(cell));
+  if (column < 0) return null;
   return {
-    box: rect ? [rect.left, rect.top, rect.width, rect.height] : [0, 0, 0, 0],
-    linkDensity: linkText / total,
-    codeDensity: codeText / total,
+    target: { kind: 'column', table: stableSelector(table), column },
+    elements: columns[column] ?? [],
   };
+}
+
+export interface PickerScope extends RepeatedScope {
+  id: 'element' | 'repeated' | 'column';
+  label: string;
+}
+
+/** What a picked element can stand for: itself, the same part of every item, or its column. */
+export function pickerScopes(element: Element): PickerScope[] {
+  const scopes: PickerScope[] = [
+    { id: 'element', label: 'この要素', target: { kind: 'selector', selector: stableSelector(element) }, elements: [element] },
+  ];
+  const repeated = repeatedPartScope(element);
+  if (repeated) scopes.push({ ...repeated, id: 'repeated', label: `各項目の同じ部分（${repeated.elements.length} 件）` });
+  const column = columnScope(element);
+  if (column) scopes.push({ ...column, id: 'column', label: `この列（${column.elements.length} セル）` });
+  return scopes;
+}
+
+function boxOf(element: Element): Box {
+  try {
+    const rect = element.getBoundingClientRect();
+    return [rect.left, rect.top, rect.width, rect.height];
+  } catch {
+    return [0, 0, 0, 0];
+  }
+}
+
+function densityStats(elements: Element[]): { text: string; linkDensity: number; codeDensity: number } {
+  let textLength = 0;
+  let linkText = 0;
+  let codeText = 0;
+  for (const element of elements) {
+    textLength += blockText(element).length;
+    linkText += Array.from(element.querySelectorAll('a')).reduce((total, link) => total + (link.textContent ?? '').length, 0);
+    codeText += Array.from(element.querySelectorAll('code, pre, kbd, samp, var')).reduce((total, code) => total + (code.textContent ?? '').length, 0);
+  }
+  const total = Math.max(1, textLength);
+  const text = elements.map(blockText).filter(Boolean).join(' | ');
+  return { text, linkDensity: linkText / total, codeDensity: codeText / total };
+}
+
+function hasOwnText(element: Element): boolean {
+  return Array.from(element.childNodes).some(
+    (node) => node.nodeType === Node.TEXT_NODE && (node as Text).data.trim() !== '',
+  );
+}
+
+/** A part of a repeated structure, with every occurrence of it on this page. */
+interface RepeatedPart {
+  target: RegionTarget;
+  occurrences: Element[];
+  repeat: string;
+}
+
+const MAX_PART_DEPTH = 3;
+
+/**
+ * Splits list items into the parts they share. A part present in at least half of the
+ * items becomes its own region; a single shared part is entered, since splitting it
+ * would only repeat the item.
+ */
+function listParts(container: Element, items: Element[]): RepeatedPart[] {
+  const itemSelector = `${stableSelector(container)} > ${itemSignature(items[0]!)}`;
+  const describe = (path: string): string =>
+    `${path ? `part "${path}" of ` : ''}each of ${items.length} repeated <${items[0]!.localName}> items in <${container.localName}>`;
+  const split = (aligned: Element[], path: string[], depth: number): RepeatedPart[] => {
+    // Text that sits directly in an item belongs to no part, so splitting would hide it.
+    if (aligned.some(hasOwnText)) return [];
+    const groups = new Map<string, Element[]>();
+    for (const element of aligned) {
+      for (const child of Array.from(element.children)) {
+        if (isExcludedElement(child) || blockText(child) === '') continue;
+        const key = selectorPart(child);
+        groups.set(key, [...(groups.get(key) ?? []), child]);
+      }
+    }
+    const shared = Array.from(groups.entries()).filter(([, elements]) => elements.length * 2 >= items.length);
+    if (shared.length === 1 && depth < MAX_PART_DEPTH) {
+      const [key, elements] = shared[0]!;
+      return split(elements, [...path, key], depth + 1);
+    }
+    if (shared.length < 2) return [];
+    return shared.map(([key, elements]) => {
+      const partPath = [...path, key];
+      return {
+        target: { kind: 'selector', selector: [itemSelector, ...partPath].join(' > ') },
+        occurrences: elements,
+        repeat: describe(partPath.join(' > ')),
+      };
+    });
+  };
+  return split(items, [], 0);
+}
+
+function tableParts(table: Element): RepeatedPart[] {
+  const { rows, columns } = tableColumns(table);
+  const selector = stableSelector(table);
+  const filled = columns
+    .map((cells, column) => ({ cells, column }))
+    .filter(({ cells }) => cells.some((cell) => blockText(cell) !== ''));
+  if (filled.length < 2) return [];
+  return filled.map(({ cells, column }) => {
+    const header = cells.find((cell) => cell.localName === 'th');
+    return {
+      target: { kind: 'column', table: selector, column },
+      occurrences: cells,
+      repeat: `column ${column + 1} of ${columns.length} in a table with ${rows} rows${header ? `, headed "${blockText(header).slice(0, 40)}"` : ''}`,
+    };
+  });
+}
+
+/** The parts of `element` that may each need their own action, or none when it is uniform. */
+function repeatedParts(element: Element): RepeatedPart[] {
+  if (element.localName === 'table') return tableParts(element);
+  const items = repeatedItems(element);
+  return items.length > 0 ? listParts(element, items) : [];
+}
+
+/** Each repeated occurrence gets its own outline, but a long list only shows its first ones. */
+const MAX_OUTLINED_OCCURRENCES = 8;
+
+function majorityAction(elements: Element[], index: RuleIndex): RegionAction {
+  const counts = new Map<RegionAction, number>();
+  for (const element of elements) {
+    const action = effectiveAction(element, index);
+    counts.set(action, (counts.get(action) ?? 0) + 1);
+  }
+  let best: RegionAction = 'descend';
+  let bestCount = 0;
+  for (const [action, count] of counts) {
+    if (count > bestCount) {
+      best = action;
+      bestCount = count;
+    }
+  }
+  return best;
 }
 
 /**
  * Regions worth a judgement call: the boundaries where the inherited action changes, or
- * where a structural decision such as "this is navigation" is about to be applied.
+ * where a structural decision such as "this is navigation" is about to be applied. A list
+ * or table whose items have several parts is split into one region per part (a column,
+ * the date of every entry), since each part can need a different action; the container
+ * itself is not asked, so the outlines never overlap.
  */
 export function collectRegions(document: Document, index: RuleIndex, limit = 30): RegionInfo[] {
   const regions: RegionInfo[] = [];
   if (!document.body) return regions;
+  const push = (
+    elements: Element[],
+    target: RegionTarget,
+    action: RegionAction,
+    repeat?: string,
+  ): void => {
+    if (regions.length >= limit) return;
+    const first = elements[0]!;
+    const stats = densityStats(elements);
+    regions.push({
+      id: `r${regions.length}`,
+      target,
+      tag: first.localName,
+      role: first.getAttribute('role') ?? undefined,
+      level: 0,
+      boxes: elements.slice(0, MAX_OUTLINED_OCCURRENCES).map(boxOf),
+      repeat,
+      text: stats.text.slice(0, 80),
+      linkDensity: stats.linkDensity,
+      codeDensity: stats.codeDensity,
+      action,
+      confidence: elements.every((element) => index.rules.has(element)) ? 0.9 : 0.6,
+      mixed: stats.linkDensity > 0.2 && stats.linkDensity < 0.6,
+    });
+  };
   const visit = (element: Element, inherited: RegionAction): void => {
     if (regions.length >= limit) return;
     if (isExcludedElement(element)) return;
     const action = effectiveAction(element, index);
     if (action === 'skip') return;
-    const boundary = action !== inherited;
-    if (boundary) {
-      const stats = densityStats(element);
-      regions.push({
-        id: `r${regions.length}`,
-        selector: stableSelector(element),
-        tag: element.localName,
-        role: element.getAttribute('role') ?? undefined,
-        level: 0,
-        box: stats.box,
-        text: blockText(element).slice(0, 80),
-        linkDensity: stats.linkDensity,
-        codeDensity: stats.codeDensity,
-        action,
-        confidence: index.rules.has(element) ? 0.9 : 0.6,
-        mixed: stats.linkDensity > 0.2 && stats.linkDensity < 0.6,
-      });
+    const parts = repeatedParts(element);
+    if (parts.length > 0) {
+      for (const part of parts) {
+        const partAction = majorityAction(part.occurrences, index);
+        if (partAction !== 'skip') push(part.occurrences, part.target, partAction, part.repeat);
+      }
+      return;
     }
+    if (action !== inherited) push([element], { kind: 'selector', selector: stableSelector(element) }, action);
     const nextInherited = action === 'descend' ? inherited : action;
     for (const child of Array.from(element.children)) {
       if (isBlockElement(child)) visit(child, nextInherited);

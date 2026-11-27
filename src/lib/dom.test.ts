@@ -1,16 +1,23 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   buildRuleIndex,
+  collectRegions,
   effectiveAction,
   findTranslatableUnits,
   pageOptOut,
   pageScope,
+  pickerScopes,
   stableSelector,
+  tableColumns,
 } from './dom';
 import type { RegionRule } from './types';
 
 function rule(selector: string, action: RegionRule['action'], source: RegionRule['source'] = 'manual'): RegionRule {
-  return { selector, action, source, confidence: 1, scope: 'profile' };
+  return { target: { kind: 'selector', selector }, action, source, confidence: 1, scope: 'profile' };
+}
+
+function columnRule(table: string, column: number, action: RegionRule['action']): RegionRule {
+  return { target: { kind: 'column', table, column }, action, source: 'manual', confidence: 1, scope: 'profile' };
 }
 
 function texts(html: string, rules: RegionRule[] = []): string[] {
@@ -128,6 +135,115 @@ describe('findTranslatableUnits', () => {
     expect(units.length).toBeGreaterThan(1);
     expect(units.every((unit) => unit.text.length <= 900)).toBe(true);
     expect(units.map((unit) => unit.text).join(' ')).toContain('This is a long sentence');
+  });
+});
+
+describe('table columns', () => {
+  const table = `<main><table id="t">
+    <tr><th colspan="2">Name and kind</th><th>Notes</th></tr>
+    <tr><td rowspan="2">alpha.txt</td><td>file</td><td>First release notes here</td></tr>
+    <tr><td>link</td><td>Second release notes here</td></tr>
+  </table></main>`;
+
+  it('places cells on the grid across rowspan', () => {
+    document.body.innerHTML = table;
+    const { columns } = tableColumns(document.querySelector('#t')!);
+    expect(columns.map((cells) => cells.map((cell) => cell.textContent))).toEqual([
+      ['alpha.txt'],
+      ['file', 'link'],
+      ['Notes', 'First release notes here', 'Second release notes here'],
+    ]);
+  });
+
+  it('applies a rule to one column without reaching a spanning header', () => {
+    const found = texts(table, [columnRule('#t', 0, 'skip'), columnRule('#t', 1, 'skip')]);
+    expect(found).toEqual(['Name and kind', 'Notes', 'First release notes here', 'Second release notes here']);
+  });
+});
+
+describe('collectRegions', () => {
+  /** The regions below `main`, which is itself one region because it switches to translate. */
+  const regionsOf = (html: string) => {
+    document.body.innerHTML = `<main>${html}</main>`;
+    const [main, ...rest] = collectRegions(document, buildRuleIndex(document, []));
+    expect(main?.target).toEqual({ kind: 'selector', selector: 'main:nth-of-type(1)' });
+    return rest;
+  };
+
+  it('splits a table into one region per column', () => {
+    const regions = regionsOf(`<table id="files">
+      <tr><th>Name</th><th>Message</th></tr>
+      <tr><td>src</td><td>Initial commit of the project</td></tr>
+      <tr><td>README.md</td><td>Update the documentation</td></tr>
+    </table>`);
+    expect(regions.map((region) => region.target)).toEqual([
+      { kind: 'column', table: '#files', column: 0 },
+      { kind: 'column', table: '#files', column: 1 },
+    ]);
+    expect(regions[0]?.boxes).toHaveLength(3);
+    expect(regions[0]?.repeat).toContain('headed "Name"');
+  });
+
+  it('splits list items into the parts they share', () => {
+    const regions = regionsOf(`<ul id="feed">
+      <li><h3>First post title</h3><p>First post summary text.</p></li>
+      <li><h3>Second post title</h3><p>Second post summary text.</p></li>
+      <li><h3>Third post title</h3><p>Third post summary text.</p></li>
+    </ul>`);
+    const selectors = regions.map((region) => region.target.kind === 'selector' ? region.target.selector : '');
+    expect(selectors).toEqual(['#feed > li > h3:nth-of-type(1)', '#feed > li > p:nth-of-type(1)']);
+    expect(regions.every((region) => region.boxes.length === 3)).toBe(true);
+    for (const selector of selectors) expect(document.querySelectorAll(selector)).toHaveLength(3);
+  });
+
+  it('enters a wrapper shared by every item before splitting', () => {
+    const regions = regionsOf(`<div id="cards">
+      <div class="card"><a href="/1"><b>One</b><span>First card body</span></a></div>
+      <div class="card"><a href="/2"><b>Two</b><span>Second card body</span></a></div>
+      <div class="card"><a href="/3"><b>Three</b><span>Third card body</span></a></div>
+    </div>`);
+    expect(regions.map((region) => region.target)).toEqual([
+      { kind: 'selector', selector: '#cards > div.card > a:nth-of-type(1) > b:nth-of-type(1)' },
+      { kind: 'selector', selector: '#cards > div.card > a:nth-of-type(1) > span:nth-of-type(1)' },
+    ]);
+  });
+
+  it('keeps a list of plain items whole', () => {
+    expect(regionsOf('<ul><li>Check the lag.</li><li>Verify writes.</li></ul>')).toEqual([]);
+  });
+
+  it('keeps items whose text sits outside any part whole', () => {
+    expect(regionsOf('<ul><li><b>Step</b> check the lag.</li><li><b>Step</b> verify writes.</li></ul>')).toEqual([]);
+  });
+
+  it('does not split the sections of an article', () => {
+    const paragraph = 'Long prose paragraph. '.repeat(20);
+    expect(regionsOf(`
+      <section><h2>One</h2><p>${paragraph}</p></section>
+      <section><h2>Two</h2><p>${paragraph}</p></section>
+      <section><h2>Three</h2><p>${paragraph}</p></section>`)).toEqual([]);
+  });
+});
+
+describe('pickerScopes', () => {
+  it('offers the same part of every item and the column of a cell', () => {
+    document.body.innerHTML = `<main><table id="t">
+      <tr><td><span class="date">Nov 1</span> <a href="/a">alpha</a></td><td>First</td></tr>
+      <tr><td><span class="date">Nov 2</span> <a href="/b">beta</a></td><td>Second</td></tr>
+    </table>
+    <ol id="list"><li><span class="when">today</span> Shipped</li><li><span class="when">monday</span> Planned</li></ol></main>`;
+    const cellScopes = pickerScopes(document.querySelector('#t td')!);
+    expect(cellScopes.map((scope) => scope.id)).toEqual(['element', 'column']);
+    expect(cellScopes[1]?.elements).toHaveLength(2);
+
+    const itemScopes = pickerScopes(document.querySelector('#list .when')!);
+    expect(itemScopes.map((scope) => scope.id)).toEqual(['element', 'repeated']);
+    expect(itemScopes[1]?.elements.map((element) => element.textContent)).toEqual(['today', 'monday']);
+    const found = findTranslatableUnits(document, [
+      { target: itemScopes[1]!.target, action: 'skip', source: 'manual', confidence: 1, scope: 'profile' },
+    ]).map((unit) => unit.text);
+    expect(found).toContain('Shipped');
+    expect(found.some((text) => text.includes('today') || text.includes('monday'))).toBe(false);
   });
 });
 

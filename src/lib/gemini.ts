@@ -91,9 +91,12 @@ export async function geminiClassifyRegions(
     `Reader language (translate into): ${target}`,
     pageLang ? `Detected page language: ${languageLabel(pageLang)}` : 'Detected page language: unknown',
     'Regions (page coordinates):',
+    'A region that repeats in a list or table is outlined once per item with the same label.',
     ...regions.map((region) => {
-      const [x, y, width, height] = region.box;
-      return `${region.id.toUpperCase()}: <${region.tag}>${region.role ? ` role=${region.role}` : ''} box=${Math.round(x)},${Math.round(y)},${Math.round(width)},${Math.round(height)} linkDensity=${region.linkDensity.toFixed(2)} codeDensity=${region.codeDensity.toFixed(2)} text="${region.text.replace(/\s+/g, ' ').slice(0, 80)}"`;
+      const boxes = region.boxes
+        .map(([x, y, width, height]) => `${Math.round(x)},${Math.round(y)},${Math.round(width)},${Math.round(height)}`)
+        .join(' ');
+      return `${region.id.toUpperCase()}: <${region.tag}>${region.role ? ` role=${region.role}` : ''}${region.repeat ? ` repeat="${region.repeat}"` : ''} box=${boxes} linkDensity=${region.linkDensity.toFixed(2)} codeDensity=${region.codeDensity.toFixed(2)} text="${region.text.replace(/\s+/g, ' ').slice(0, 80)}"`;
     }),
   ];
   const input: Array<Record<string, unknown>> = [{ type: 'text', text: lines.join('\n') }];
@@ -111,7 +114,7 @@ export async function geminiClassifyRegions(
     const label = region.id.toUpperCase();
     questions[region.id] = {
       type: 'choice',
-      instructions: `Region ${label} is <${region.tag}>${region.role ? ` with role ${region.role}` : ''}. It contains: ${region.text.slice(0, 100)}. Should its text be translated for a reader of ${target}?`,
+      instructions: `Region ${label} is <${region.tag}>${region.role ? ` with role ${region.role}` : ''}${region.repeat ? `, repeated as ${region.repeat}` : ''}. It contains: ${region.text.slice(0, 100)}. Should its text be translated for a reader of ${target}?`,
       criteria: ACTION_CRITERIA,
     };
   }

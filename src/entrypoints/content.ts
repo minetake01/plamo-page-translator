@@ -8,7 +8,9 @@ import {
   needsDecision,
   pageOptOut,
   pageScope,
+  pickerScopes,
   stableSelector,
+  type PickerScope,
   type RuleIndex,
   type TextUnit,
 } from '../lib/dom';
@@ -162,7 +164,7 @@ async function learnProfile(): Promise<SiteProfile | null> {
   const rules: RegionRule[] = decided.regions
     .filter((region) => decided.answered.has(region.id) && region.action !== 'descend')
     .map((region) => ({
-      selector: region.selector,
+      target: region.target,
       // labels_only is not rendered yet; skipping is safer than changing a tab bar.
       action: region.action === 'labels_only' ? 'skip' : region.action,
       source: 'gemini' as const,
@@ -465,13 +467,20 @@ async function captureFullPage(regions: RegionInfo[]): Promise<string | undefine
   context.font = `${Math.round(16 * scale)}px Segoe UI, Arial`;
   context.textBaseline = 'top';
   for (const region of regions) {
-    const [x, top, width, boxHeight] = region.box;
-    const pageTop = (top + startY) * scale;
-    context.strokeRect(x * scale, pageTop, width * scale, boxHeight * scale);
-    context.fillStyle = '#e11d48';
-    context.fillRect(Math.max(0, x * scale - 36 * scale), pageTop, 34 * scale, 24 * scale);
-    context.fillStyle = '#fff';
-    context.fillText(region.id.toUpperCase(), Math.max(2, x * scale - 34 * scale), pageTop + 3 * scale);
+    // Every occurrence of a repeated part carries the same label, so a column or "the
+    // date of each entry" reads as one region. The label sits inside the top-right corner:
+    // adjacent cells leave no room outside the box, and text starts at the left.
+    const label = region.id.toUpperCase();
+    const labelWidth = context.measureText(label).width + 8 * scale;
+    for (const [x, top, width, boxHeight] of region.boxes) {
+      const pageTop = (top + startY) * scale;
+      const right = (x + width) * scale;
+      context.strokeRect(x * scale, pageTop, width * scale, boxHeight * scale);
+      context.fillStyle = '#e11d48';
+      context.fillRect(right - labelWidth, pageTop, labelWidth, 22 * scale);
+      context.fillStyle = '#fff';
+      context.fillText(label, right - labelWidth + 4 * scale, pageTop + 3 * scale);
+    }
   }
 
   const maxWidth = 1_280;
@@ -499,24 +508,47 @@ function startPicker(): void {
     <style>
       #outline{position:fixed;border:3px solid #e11d48;background:rgba(225,29,72,.08);display:none;pointer-events:none}
       #tag{position:fixed;background:#e11d48;color:#fff;font:600 12px/1.4 Segoe UI,Arial;padding:3px 7px;border-radius:3px;display:none;pointer-events:none;max-width:60vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      #bar{position:fixed;display:none;gap:6px;background:#111827;padding:6px;border-radius:8px;pointer-events:auto;box-shadow:0 8px 30px rgba(0,0,0,.35)}
+      .scope{position:fixed;border:2px dashed #e11d48;background:rgba(225,29,72,.12);pointer-events:none}
+      #bar{position:fixed;display:none;flex-direction:column;gap:6px;background:#111827;padding:6px;border-radius:8px;pointer-events:auto;box-shadow:0 8px 30px rgba(0,0,0,.35)}
+      .row{display:flex;gap:6px}
       button{border:0;border-radius:5px;padding:7px 10px;font:600 12px Segoe UI,Arial;cursor:pointer;background:#e5e7eb;color:#111827}
       button.primary{background:#e11d48;color:#fff}button.ghost{background:#374151;color:#fff}
+      button[data-scope]{background:#374151;color:#d1d5db}button[data-scope][aria-pressed="true"]{background:#f9fafb;color:#111827}
     </style>
-    <div id="outline"></div><div id="tag"></div><div id="bar">
-      <button data-action="translate" class="primary">翻訳する</button>
-      <button data-action="skip" class="ghost">翻訳しない</button>
-      <button data-action="cancel">キャンセル</button>
+    <div id="outline"></div><div id="tag"></div><div id="scopes"></div><div id="bar">
+      <div class="row" id="scope-buttons"></div>
+      <div class="row">
+        <button data-action="translate" class="primary">翻訳する</button>
+        <button data-action="skip" class="ghost">翻訳しない</button>
+        <button data-action="cancel">キャンセル</button>
+      </div>
     </div>`;
   document.documentElement.appendChild(host);
   const outline = shadow.querySelector<HTMLElement>('#outline')!;
   const tag = shadow.querySelector<HTMLElement>('#tag')!;
   const bar = shadow.querySelector<HTMLElement>('#bar')!;
+  const scopeLayer = shadow.querySelector<HTMLElement>('#scopes')!;
+  const scopeButtons = shadow.querySelector<HTMLElement>('#scope-buttons')!;
   let current: Element | null = null;
-  let selected: Element | null = null;
+  let scopes: Array<PickerScope> = [];
+  let chosen: PickerScope | null = null;
+
+  const choose = (scope: PickerScope): void => {
+    chosen = scope;
+    for (const button of Array.from(scopeButtons.children)) {
+      button.setAttribute('aria-pressed', String((button as HTMLElement).dataset.scope === scope.id));
+    }
+    scopeLayer.replaceChildren(...scope.elements.map((element) => {
+      const rect = element.getBoundingClientRect();
+      const box = document.createElement('div');
+      box.className = 'scope';
+      box.style.cssText = `left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px`;
+      return box;
+    }));
+  };
 
   const onMove = (event: MouseEvent): void => {
-    if (selected) return;
+    if (chosen) return;
     const element = document.elementFromPoint(event.clientX, event.clientY);
     if (!element || host.contains(element)) return;
     current = element;
@@ -535,12 +567,21 @@ function startPicker(): void {
     if (event.composedPath().includes(host)) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    if (!current || host.contains(current)) return;
-    selected = current;
+    if (chosen || !current || host.contains(current)) return;
+    scopes = pickerScopes(current);
+    scopeButtons.replaceChildren(...scopes.map((scope) => {
+      const button = document.createElement('button');
+      button.dataset.scope = scope.id;
+      button.textContent = scope.label;
+      return button;
+    }));
+    scopeButtons.hidden = scopes.length < 2;
+    choose(scopes[0]!);
+    outline.style.display = 'none';
     const rect = current.getBoundingClientRect();
     bar.style.display = 'flex';
-    bar.style.left = `${Math.max(8, Math.min(window.innerWidth - 280, rect.left))}px`;
-    bar.style.top = `${Math.max(8, Math.min(window.innerHeight - 60, rect.top + 8))}px`;
+    bar.style.left = `${Math.max(8, Math.min(window.innerWidth - 360, rect.left))}px`;
+    bar.style.top = `${Math.max(8, Math.min(window.innerHeight - 100, rect.top + 8))}px`;
   };
   const cleanup = (): void => {
     document.removeEventListener('mousemove', onMove, true);
@@ -549,6 +590,12 @@ function startPicker(): void {
     host.remove();
     picker = null;
   };
+  scopeButtons.addEventListener('click', (event) => {
+    event.stopPropagation();
+    const id = (event.target as Element).closest<HTMLButtonElement>('button[data-scope]')?.dataset.scope;
+    const scope = scopes.find((candidate) => candidate.id === id);
+    if (scope) choose(scope);
+  });
   const onKey = (event: KeyboardEvent): void => {
     if (event.key === 'Escape') cleanup();
   };
@@ -561,16 +608,16 @@ function startPicker(): void {
       cleanup();
       return;
     }
-    if (!selected || (action !== 'translate' && action !== 'skip')) {
+    if (!chosen || (action !== 'translate' && action !== 'skip')) {
       cleanup();
       return;
     }
-    const targetElement = selected;
+    const target = chosen.target;
     cleanup();
     const currentProfile = profile ?? await learnProfile();
     if (!currentProfile) return;
     const rule: RegionRule = {
-      selector: stableSelector(targetElement),
+      target,
       action,
       source: 'manual',
       confidence: 1,

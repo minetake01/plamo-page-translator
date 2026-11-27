@@ -955,6 +955,27 @@ const translateIds = Object.entries(answers)
 - 画像は `medium` を既定。小さい文字が多いページだけ `high`。
 - スクリーンショットが取れない/拒否された場合は、テキストだけの判定にフォールバックする。
 
+#### 繰り返し構造（リスト・テーブル）の分離
+
+リストやテーブルでは、項目の中の部分ごとに扱いが違うことが多い（ファイル名の列は skip、説明の列は translate。
+各投稿のタイトルは translate、日付やビルド番号は skip）。コンテナを 1 リージョンにすると、
+判断モデルは「全部訳す/全部訳さない」しか答えられない。そこで、リージョン収集の段階で繰り返し構造を部分に分ける。
+
+- **テーブル**: セルをグリッドに配置し（`colspan` / `rowspan` を考慮）、**列ごとに 1 リージョン**にする。
+  複数列にまたがるセルはどの列にも属さない（列ルールが見出しの結合セルに波及しないように）。
+  ルールは `{ kind: 'column', table, column }` として保存し、適用時にグリッドを組み直して解決する。
+- **リスト/カード**: 同じ形（タグ + 安定クラス）の子が並ぶコンテナを繰り返しとみなす。
+  `ul`/`ol`/`dl`/`menu` は 2 件以上、それ以外は 3 件以上かつ平均 300 文字以下（記事の section を分けないため）。
+  項目内で半数以上の項目に共通する子要素を「部分」とし、**部分ごとに 1 リージョン**にする。
+  共通する子が 1 つだけなら（`li > a > …` のようなラッパ）その中に最大 3 段まで入る。
+  項目の直下にテキストがある場合は、部分に分けると取りこぼすので分けない。
+  ルールは `#feed > li > h3:nth-of-type(1)` のような**複数要素に一致するセレクタ**で保存する。
+- 分けたコンテナ自身には質問しない。矩形が重ならない。
+- 注釈画像では、**同じ部分のすべての出現箇所に同じ番号**を描く（最大 8 箇所）。番号は枠の内側右上に置く
+  （隣のセルと接していて外側に置き場がなく、左上だと文字を隠すため）。
+- テキストアウトラインと質問には `repeat="column 1 of 2 in a table with 4 rows, headed "Name""` のような
+  繰り返しの説明と、全出現箇所の box を入れる。
+
 ### 5.4 スクリーンショットの取得と注釈（全体1枚）
 
 `captureVisibleTab` は**ビューポートしか取れない**。全ページ1枚は、スクロール＋スティッチで作る。
@@ -1017,6 +1038,8 @@ const translateIds = Object.entries(answers)
   - `p.article-body` / `translate` / `heuristic 0.9`
   - `nav.tabs` / `skip` / `gemini 0.95`
 - クリックで選択。ツールバーを表示:
+  - 適用範囲: 「この要素」「各項目の同じ部分（n 件）」「この列（n セル）」。
+    繰り返し構造の中で選んだときだけ後ろの 2 つが出る。選んだ範囲の全要素を破線で示す。
   - 「翻訳する」「翻訳しない」「ラベルのみ」「キャンセル」
   - 「同じ構造のページにも適用」チェック（既定 ON）
   - ツールバーは `pointer-events: auto` にし、クリックを `stopPropagation` する。
@@ -1029,7 +1052,7 @@ const translateIds = Object.entries(answers)
 - ルール:
   ```ts
   type ManualRule = {
-    selector: string
+    target: RegionTarget       // §6.4。要素 1 つ、各項目の同じ部分、テーブルの列
     fingerprint: ElementFingerprint
     action: 'translate' | 'skip' | 'labels_only'
     scope: 'url' | 'profile'
@@ -1179,8 +1202,12 @@ type SiteProfile = {
   needsReview?: boolean       // Gemini 失敗/低確信で作られたプロファイル
 }
 
+type RegionTarget =
+  | { kind: 'selector'; selector: string }               // 複数要素に一致してよい
+  | { kind: 'column'; table: string; column: number }    // テーブルの列（span 考慮）
+
 type RegionRule = {
-  selector: string
+  target: RegionTarget
   fingerprint: ElementFingerprint
   action: 'translate' | 'skip' | 'labels_only' | 'descend'
   source: 'manual' | 'gemini' | 'heuristic'
