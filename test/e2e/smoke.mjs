@@ -182,10 +182,14 @@ try {
   }));
   console.log(JSON.stringify({ mixed }, null, 2));
   await page.screenshot({ path: join(artifacts, 'mixed-after.png'), fullPage: true });
+  const englishHeadingSource = 'How regional failover works';
+  const englishParagraphSource = 'When a primary region becomes unavailable, the control plane promotes a standby region and updates the global DNS record.';
   const mixedOk = mixed.japaneseHeading === '海外の掲示板から'
     && mixed.japaneseNote?.startsWith('このページでは')
-    && mixed.englishHeading?.startsWith('翻訳済み: ')
-    && mixed.englishParagraph?.startsWith('翻訳済み: ')
+    && mixed.englishHeading !== englishHeadingSource
+    && (mixed.englishHeading?.length ?? 0) > 0
+    && mixed.englishParagraph !== englishParagraphSource
+    && (mixed.englishParagraph?.length ?? 0) > 0
     && mixed.japaneseComment === 'これは日本語のコメントです。翻訳しないでください。';
   if (!mixedOk) {
     throw new Error(`mixed language page was not handled as expected: ${JSON.stringify(mixed)}`);

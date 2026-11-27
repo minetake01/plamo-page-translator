@@ -80,6 +80,10 @@
 | `local-markdown` | ローカル fixture | `fixtures/markdown.html` | Markdown 化、URL プレースホルダ、`*`/`[` のリテラル、span フォールバック |
 | `local-lang-mismatch` | ローカル fixture | `fixtures/lang-mismatch.html` | `lang=en` でも日本語本文は翻訳しない |
 | `local-mixed` | ローカル fixture | `fixtures/mixed.html` | 日本語ページ内の英語ブロックだけを翻訳し、日本語は原文のまま |
+| `local-wrapped` | ローカル fixture | `fixtures/wrapped.html` | 改行を含む段落、ブロック子の隣のテキスト、入れ子リスト、長文、`【1】` を翻訳する |
+| `local-chrome` | ローカル fixture | `fixtures/chrome.html` | タブ、日時、ファイル名、ページ内ナビを翻訳しない |
+| `local-kanji-only` | ローカル fixture | `fixtures/kanji-only.html` | 英字ページの漢字だけのブロックを翻訳しない |
+| `local-late-render` | ローカル fixture | `fixtures/dynamic.html` | 読み込み後に描画された本文も翻訳する |
 | `local-tabs` | ローカル fixture | `fixtures/tabs.html` | タブ/ファイル名が翻訳されない |
 | `local-dynamic` | ローカル fixture | `fixtures/dynamic.html` | 1 秒後の追加段落を翻訳 |
 | `local-shadow` | ローカル fixture | `fixtures/shadow.html` | open Shadow DOM を翻訳、closed は対象外 |
@@ -383,6 +387,9 @@ pnpm test
 
 # E2E（モック Gemini、Chrome headed）
 pnpm test:e2e -- --mock-gemini
+
+# 翻訳単位・領域判定・復元の回帰（実 PLaMo、日本語訳で検証）
+pnpm test:e2e:regressions
 
 # 固定コーパスだけ
 pnpm test:e2e -- --mock-gemini --sites github-repo,github-issue,amazon-product,wikipedia-en,mdn

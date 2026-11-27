@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Wrapped paragraphs — Acme Cloud</title>
+</head>
+<body>
+  <main>
+    <h1>Release notes</h1>
+
+    <!-- Source newlines inside a paragraph are layout, not line breaks. -->
+    <p id="wrapped">When a primary region becomes unavailable,
+      the control plane promotes a standby region
+      and updates the global DNS record.</p>
+
+    <!-- Text that sits next to a block child must still be translated. -->
+    <div id="mixed-block">This text sits directly in a div before a paragraph.<p id="inner">Paragraph inside the div.</p></div>
+
+    <!-- A list item with a nested list has its own text. -->
+    <ul id="nested">
+      <li>Parent list item text
+        <ul><li>Child list item text</li></ul>
+      </li>
+    </ul>
+
+    <!-- Longer than one request should carry. -->
+    <p id="long">The control plane keeps a replicated log of every routing change so that a standby region can catch up without losing writes. Operators can inspect the log to see which region held the primary at any point in time. The log is compacted on a schedule and the retention window is configurable per service. A promotion that happens while the log is compacting is still safe because the control plane waits for the compaction to finish before it flips the DNS record. This paragraph exists to push the translation unit past the single request limit that the extension enforces, so the split path is exercised. If the split were broken, this paragraph would stay in English after translation. That would be visible in the regression test as a paragraph whose text still matches the English source. The test compares the rendered text with the source text it knows about, so any failure here is unambiguous. Adding a few more clauses keeps the paragraph comfortably over the limit and still reads like documentation rather than filler text.</p>
+
+    <!-- Footnote markers that collide with the default slot markers. -->
+    <p id="footnote">As described in【1】, the standby region【2】 takes over automatically.</p>
+
+    <!-- More links than one request should carry. -->
+    <p id="links">Read <a href="/a">the overview</a> and <a href="/b">the checklist</a> before you start. The remaining links are <a href="/c">one</a>, <a href="/d">two</a>, <a href="/e">three</a>, <a href="/f">four</a>, <a href="/g">five</a>, <a href="/h">six</a>, <a href="/i">seven</a>, <a href="/j">eight</a>, <a href="/k">nine</a>, <a href="/l">ten</a>, <a href="/m">eleven</a>, <a href="/n">twelve</a>, <a href="/o">thirteen</a>, <a href="/p">fourteen</a>, <a href="/q">fifteen</a>, <a href="/r">sixteen</a>, <a href="/s">seventeen</a>, <a href="/t">eighteen</a>, <a href="/u">nineteen</a>, <a href="/v">twenty</a>, <a href="/w">twenty one</a>, <a href="/x">twenty two</a>.</p>
+  </main>
+</body>
+</html>

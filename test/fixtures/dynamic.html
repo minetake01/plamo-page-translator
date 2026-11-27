@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Dynamic content</title>
+</head>
+<body>
+  <main id="root"><p>Loading the report…</p></main>
+  <script>
+    window.setTimeout(() => {
+      const root = document.getElementById('root');
+      root.innerHTML = '<h1>Loaded later</h1><p>This content was rendered by JavaScript after load.</p>';
+    }, 2500);
+  </script>
+</body>
+</html>
