@@ -746,53 +746,26 @@ type ProviderConfig = {
 
 ## 5. 領域判定（構造 + 画像 + Gemini）
 
-### 5.1 構造認識
+### 5.1 意味論的リージョン分割（非重複パーティショニング）
 
-ページを「リージョン」の木として捉える。
+ページを「互いに重ならない意味論的なまとまり（リージョン）」の集合に分割し、判断モデル（Gemini）とページ上の領域エディタの両方が同じ境界を見るようにする。
 
-- リージョン候補:
-  - セマンティック要素: `main`, `article`, `nav`, `header`, `footer`, `aside`, `section`
-  - ARIA ランドマーク: `[role=main]`, `[role=navigation]`, `[role=banner]`, `[role=contentinfo]`, `[role=complementary]`, `[role=search]`, `[role=tablist]`, `[role=menu]`
-  - 構造化データ: `[itemprop=articleBody]`, `[itemscope]`
-  - 上記を含むブロックコンテナ（深さ 4〜6 まで）
-- 各リージョンの特徴:
-  - `level`（トップレベル = 0）
-  - `tag`, `role`, `id`, 安定クラス
-  - バウンディングボックス（正規化）
-  - `textLength`, `paragraphCount`, `sentenceCount`
-  - `linkDensity`（リンクテキスト長 / 全テキスト長）
-  - `codeDensity`（`code`/`pre`/等幅フォントの文字数 / 全文字数）
-  - `punctuationDensity`
-  - `uiLabelScore`（短いラベル・`role=tab`/`button`/`menuitem`・大文字が多い）
-  - `formControlCount`
-  - `fontSize`, `fontWeight`（見出し判定）
-  - `position`（fixed/sticky はナビ/バナー候補）
-- 初期アクション:
-  - `main`/`article`/`[role=main]`/`[itemprop=articleBody]` → `translate`
-  - `nav`/`header`/`footer`/`aside`/`[role=navigation]`/`[role=banner]`/`[role=contentinfo]` → `skip`
-  - `pre`/`code`/`kbd`/`samp`/`var`/`[class*=highlight]`/`[class*=language-]` → `skip`
-  - `[role=tablist]`/`[role=tab]`/`[role=menu]`/`[role=menubar]`/`[role=toolbar]` → `skip`
-  - `input`/`select`/`textarea`/`option` → `skip`
-  - `time`/`[datetime]`/`.byline`/`.author`/`.date`/`.timestamp`/`.filename`/`.file-name`/`.path` → `skip`
-  - `[class*=cookie]`/`[class*=consent]`/`[class*=advert]`/`[class*=sponsor]`/`[class*=promo]` → `skip`
-  - `[class*=comment]` → 保留（コメントは本文のことがある）
-  - `sidebar`/`related`/`recommend` → `skip`（設定で変更可）
-- コンテンツ密度:
-  - `textLength >= 200 && linkDensity < 0.3 && paragraphCount >= 2` → `translate`
-  - `textLength < 20 && linkDensity > 0.5` → `skip`
-  - `codeDensity > 0.3` → `skip`
-- 確信度の目安:
-  - セマンティック要素/role で決まる: 0.9
-  - クラス名 + 密度で決まる: 0.7
-  - 密度だけ: 0.6
-  - どれにも当てはまらない: 0.4（`descend` か Gemini へ）
-- **skip 判定の安全弁**: `skip` 候補でも `textLength > 500 && linkDensity < 0.3` なら
-  `descend` にして子を見る。ヘッダー/サイドバーに見えるが本文が入っているケースを救う。
+- **透過ラッパーの展開**:
+  - SPA のルートラッパー（`#__nuxt`, `#__docusaurus`, `div.logged-out` など単一の子ブロックを持つラッパー）や `display: contents` 要素は自身をリージョンにせず、子へ降りる。
+  - 非表示（`display: none` / `visibility: hidden` / `opacity: 0` / 2px 以下の不可視ボックス）および保護要素（`script`, `style`, `code` など）と可視文字を持たない要素は除外する。
+- **分割と停止の境界**:
+  - サイトレベルのレイアウトクローム（`nav`, `aside`, ページ外枠の `header`/`footer`, `[role=navigation|banner|contentinfo|complementary|search|tablist|menu|toolbar]`、クラス/ID トークンによるクローム）は原子的な `skip` リージョンとして停止する。
+  - コンテナが分割するのは、① サブツリー内にクローム・コンテンツランドマーク（`main`/`article`）・対話的フォーム・繰り返し構造・明示ルールを含む場合、② 2 カラム以上の空間レイアウトを持つ場合、③ 高リンク密度・フォームと本文が混在する不均一な子を持つ場合に限る。
+  - **本文コンテナの保護**: 段落・見出し・引用・リストなどの散文要素が主体のコンテナや `<section>` 群は細分化しない。直下に >6 個の散文要素を抱えるフラットな `<main>` も 1 リージョンに保ち、直下のクロームや手動ルールだけを `level: 1` の例外として浮かせる。
+  - **繰り返しストリームのスケーラビリティ**: タイムラインやフィードのように同一クラス付き要素が並ぶが共通パーツに分解できないストリームは 1 リージョンにまとめ、項目数が増えてもリージョン数が爆発しないようにする。
+  - **ボトムアップ統合**: 分割した子リージョンがすべて `skip` になった場合は親を 1 つの `skip` リージョンへ統合する。
+  - **明示ルール（`level: 1` 例外）**: 手動または学習済みルールが親の判定を覆す場合、親リージョンを分割せず該当要素だけを `level: 1` の例外リージョンとして出力する。
+- **密度指標**:
+  - `readableText`（`<script>`/`<style>`/`<code>` と非表示要素を除外した可視テキスト）でテキスト量とリンク密度を測り、埋め込み JSON や隠しテキストで `linkDensity > 1` にならないようにする。
 - **chrome クラスの安全弁**: `sidebar` などの chrome 名を持つ要素でも、ページの可視テキストの
   40% 以上を抱えるなら chrome とみなさない。ページラッパー（`new-page sidebar`）や
   `<body class="navigation-with-keyboard">` がページ全体を止めるのを防ぐ。`html`/`body` 自体は
   chrome にしない。
-- `header` でも `h1` を含み、段落が 200 文字以上あれば `descend`（記事ヘッダーの見出し・リード）。
 
 ### 5.2 リージョンアクション
 
@@ -975,15 +948,18 @@ const translateIds = Object.entries(answers)
 各投稿のタイトルは translate、日付やビルド番号は skip）。コンテナを 1 リージョンにすると、
 判断モデルは「全部訳す/全部訳さない」しか答えられない。そこで、リージョン収集の段階で繰り返し構造を部分に分ける。
 
-- **テーブル**: セルをグリッドに配置し（`colspan` / `rowspan` を考慮）、**列ごとに 1 リージョン**にする。
+- **テーブル**: セルをグリッドに配置し（`colspan` / `rowspan` を考慮）、2 行以上で非空列が 2 列以上ある場合に**列ごとに 1 リージョン**にする。
   複数列にまたがるセルはどの列にも属さない（列ルールが見出しの結合セルに波及しないように）。
   ルールは `{ kind: 'column', table, column }` として保存し、適用時にグリッドを組み直して解決する。
-- **リスト/カード**: 同じ形（タグ + 安定クラス）の子が並ぶコンテナを繰り返しとみなす。
-  `ul`/`ol`/`dl`/`menu` は 2 件以上、それ以外は 3 件以上かつ平均 300 文字以下（記事の section を分けないため）。
-  項目内で半数以上の項目に共通する子要素を「部分」とし、**部分ごとに 1 リージョン**にする。
+- **リスト/カード**: 同じ形（タグ + 安定クラス）のブロック子が並ぶコンテナを繰り返しとみなす。
+  `ul`/`ol`/`dl`/`menu` は 2 件以上、それ以外は 3 件以上かつ平均 400 文字以下（記事の section や 1 行のバッジ列を分けないため）。
+  項目内で半数以上の項目に共通する子要素（および項目内で一意なクラス付きパーツのうち 25% 以上に出現するもの）を「部分」とし、
+  半分以上の項目が 2 つ以上の子を持ち、かつ共有パーツが項目テキストの 75% 以上をカバーする場合に**部分ごとに 1 リージョン**にする。
+  項目内で一意な部分には `:nth-of-type` を付けず、任意の省略要素があっても位置ずれしないようにする。
   共通する子が 1 つだけなら（`li > a > …` のようなラッパ）その中に最大 3 段まで入る。
   項目の直下にテキストがある場合は、部分に分けると取りこぼすので分けない。
-  ルールは `#feed > li > h3:nth-of-type(1)` のような**複数要素に一致するセレクタ**で保存する。
+  一致しない兄弟要素は切り捨てず、通常の分割対象として同じ DOM 順で残す。
+  ルールは `#feed > li > h3` のような**複数要素に一致するセレクタ**で保存する。
 - 分けたコンテナ自身には質問しない。矩形が重ならない。
 - 注釈画像では、**同じ部分のすべての出現箇所に同じ番号**を描く（最大 8 箇所）。番号は枠の内側右上に置く
   （隣のセルと接していて外側に置き場がなく、左上だと文字を隠すため）。
@@ -1046,7 +1022,7 @@ const translateIds = Object.entries(answers)
 
 - ポップアップの「領域を編集」から、1 つのモードを起動する。
 - ページ上の全領域を枠で描画する。
-  - 実線 = `translate`、破線 = `skip`。凡例と「n / m 領域を翻訳」を下部バーに出す。
+  - 実線 = `translate`、破線 = `skip`。凡例と「n / m 領域を翻訳」を下部バーに出す。`level: 1` の例外領域は `z-index` で親枠より前面に重ねる。
   - 枠はビューポート座標に描き、スクロール（内部スクロール含む）ごとに位置を更新する。
     翻訳後のレイアウト変化も定期的に測り直す。
 - ホバー中の要素に枠とラベルを表示:

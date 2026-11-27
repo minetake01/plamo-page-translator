@@ -671,6 +671,7 @@ function startRegionEditor(): void {
         const box = document.createElement('div');
         box.className = `box ${enabled ? 'enabled' : 'disabled'}`;
         box.dataset.region = region.id;
+        box.style.zIndex = String(region.level);
         placed.push({ element, box, clips: clippingAncestors(element) });
         layer.append(box);
       }
@@ -974,6 +975,7 @@ async function captureFullPage(regions: RegionInfo[]): Promise<string | undefine
     const label = region.id.toUpperCase();
     const labelWidth = context.measureText(label).width + 8 * scale;
     for (const [x, top, width, boxHeight] of region.boxes) {
+      if (width <= 1 || boxHeight <= 1) continue;
       const pageTop = (top + startY) * scale;
       const right = (x + width) * scale;
       context.strokeRect(x * scale, pageTop, width * scale, boxHeight * scale);

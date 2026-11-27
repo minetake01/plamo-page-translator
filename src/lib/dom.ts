@@ -27,25 +27,36 @@ const EXCLUDED_SELECTOR = [
   '[contenteditable="plaintext-only"]',
 ].join(',');
 
-const STRUCTURAL_SKIP_SELECTOR = [
+const LAYOUT_SKIP_SELECTOR = [
   'nav', 'aside',
   '[role="navigation"]', '[role="contentinfo"]', '[role="complementary"]',
-  '[role="banner"]', '[role="search"]', '[role="tablist"]', '[role="tab"]',
+  '[role="banner"]', '[role="search"]', '[role="tablist"]',
   '[role="menu"]', '[role="menubar"]', '[role="toolbar"]',
+].join(',');
+
+const STRUCTURAL_SKIP_SELECTOR = [
+  LAYOUT_SKIP_SELECTOR,
+  '[role="tab"]',
   'time', '[datetime]',
   '[aria-hidden="true"]',
 ].join(',');
 
 const STRUCTURAL_TRANSLATE_SELECTOR = 'main, article, [role="main"], [itemprop="articleBody"]';
 
-/** Class-name tokens that mark chrome rather than content. */
-const UI_TOKENS = new Set([
-  'filename', 'file-name', 'filepath', 'file-path', 'path', 'byline', 'author',
-  'date', 'timestamp', 'breadcrumb', 'breadcrumbs', 'pagination', 'pager',
+/** Class/ID tokens that mark page-level layout chrome. */
+const LAYOUT_UI_TOKENS = new Set([
+  'breadcrumb', 'breadcrumbs', 'pagination', 'paginate', 'pager',
   'toc', 'table-of-contents', 'cookie', 'consent', 'advert', 'ad', 'ads',
   'sponsor', 'sponsored', 'promo', 'related', 'recommended', 'recommend',
   'sidebar', 'share', 'sharing', 'social', 'toolbar', 'tabs', 'tablist',
   'menu', 'nav', 'navigation',
+]);
+
+/** Class/ID tokens that mark chrome or inline UI metadata rather than content. */
+const UI_TOKENS = new Set([
+  ...LAYOUT_UI_TOKENS,
+  'filename', 'file-name', 'filepath', 'file-path', 'path', 'byline', 'author',
+  'date', 'timestamp',
 ]);
 
 export function pageOptOut(document: Document): boolean {
@@ -84,34 +95,39 @@ export function isExcludedElement(element: Element): boolean {
 
 const TOKEN_SPLIT = /[\s_-]+/;
 
-function classTokens(element: Element): string[] {
-  const tokens = new Set<string>();
-  for (const name of Array.from(element.classList)) {
-    const lower = name.toLowerCase();
-    tokens.add(lower);
-    for (const part of lower.split(TOKEN_SPLIT)) {
-      if (part) tokens.add(part);
-    }
+function addTokens(tokens: Set<string>, raw: string): void {
+  const lower = raw.toLowerCase();
+  tokens.add(lower);
+  for (const part of lower.split(TOKEN_SPLIT)) {
+    if (part) tokens.add(part);
   }
+}
+
+function nameTokens(element: Element): string[] {
+  const tokens = new Set<string>();
+  for (const name of Array.from(element.classList)) addTokens(tokens, name);
+  const id = element.getAttribute('id');
+  if (id) addTokens(tokens, id);
   return Array.from(tokens);
 }
 
-const readableLengths = new WeakMap<Element, { generation: number; length: number }>();
-/** Scan passes reuse the measured lengths; the DOM changes between passes. */
+const readableTexts = new WeakMap<Element, { generation: number; text: string }>();
+/** Scan passes reuse the measured text; the DOM changes between passes. */
 let readableGeneration = 0;
 
 function resetReadableLengths(): void {
   readableGeneration += 1;
 }
 
-/** Visible text length, used to tell a chrome region from the page that carries the article. */
-function readableTextLength(element: Element): number {
-  const cached = readableLengths.get(element);
-  if (cached && cached.generation === readableGeneration) return cached.length;
-  let total = 0;
+/** Visible readable text (excluding protected tags like `<script>`, `<style>`, `<code>`), used for density and chrome detection. */
+function readableText(element: Element): string {
+  const cached = readableTexts.get(element);
+  if (cached && cached.generation === readableGeneration) return cached.text;
+  const parts: string[] = [];
   const visit = (node: Node): void => {
     if (node.nodeType === Node.TEXT_NODE) {
-      total += (node as Text).data.replace(/\s+/g, ' ').trim().length;
+      const chunk = (node as Text).data.replace(/\s+/g, ' ').trim();
+      if (chunk) parts.push(chunk);
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
@@ -122,20 +138,26 @@ function readableTextLength(element: Element): number {
     for (const grandchild of Array.from(child.childNodes)) visit(grandchild);
   };
   for (const child of Array.from(element.childNodes)) visit(child);
-  readableLengths.set(element, { generation: readableGeneration, length: total });
-  return total;
+  const text = parts.join(' ');
+  readableTexts.set(element, { generation: readableGeneration, text });
+  return text;
+}
+
+/** Visible text length, used to tell a chrome region from the page that carries the article. */
+function readableTextLength(element: Element): number {
+  return readableText(element).length;
 }
 
 /**
- * Class names mark chrome, but a layout modifier such as `new-page sidebar` also sits on the
- * wrapper that carries the article, and `<body class="navigation-with-keyboard">` is an
+ * Class names and IDs mark chrome, but a layout modifier such as `new-page sidebar` also sits on
+ * the wrapper that carries the article, and `<body class="navigation-with-keyboard">` is an
  * accessibility mode. Chrome is a minority of the readable text; a region holding most of it
  * is the page, not a sidebar.
  */
 const CHROME_TEXT_SHARE_MAX = 0.4;
 
-function isChromeClass(element: Element): boolean {
-  if (!classTokens(element).some((token) => UI_TOKENS.has(token))) return false;
+function isChromeClass(element: Element, tokenSet: Set<string> = UI_TOKENS): boolean {
+  if (!nameTokens(element).some((token) => tokenSet.has(token))) return false;
   const document = element.ownerDocument;
   if (element === document.body || element === document.documentElement) return false;
   const body = document.body;
@@ -144,13 +166,22 @@ function isChromeClass(element: Element): boolean {
   return share < CHROME_TEXT_SHARE_MAX;
 }
 
+/** Site-level layout chrome that forms an atomic skip region boundary. */
+function isLayoutSkip(element: Element): boolean {
+  if (element.localName === 'header' || element.localName === 'footer') {
+    return !element.closest('article, main, [role="main"]');
+  }
+  if (element.matches(LAYOUT_SKIP_SELECTOR)) return true;
+  return isChromeClass(element, LAYOUT_UI_TOKENS);
+}
+
 export function isStructuralSkip(element: Element): boolean {
   if (element.localName === 'header' || element.localName === 'footer') {
     return !element.closest('article, main, [role="main"]');
   }
   if (element.matches(STRUCTURAL_SKIP_SELECTOR)) return true;
   if (element.hasAttribute('hidden')) return true;
-  return isChromeClass(element);
+  return isChromeClass(element, UI_TOKENS);
 }
 
 function isStructuralTranslate(element: Element): boolean {
@@ -449,14 +480,23 @@ export function pageScope(document: Document): Element {
 }
 
 const SELECTOR_CLASS = /^[A-Za-z][\w-]{0,24}$/;
-const SELECTOR_UNSTABLE_CLASS = /^(css|sc|jsx|emotion|svelte|styled)-/;
+const SELECTOR_UNSTABLE_CLASS = /^(css|sc|jsx|emotion|svelte|styled)-|__(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]{5,}$|_(?=[A-Za-z0-9_]*[A-Z0-9])[A-Za-z0-9_]{4,}$|-(?=[A-Za-z0-9]*[A-Z])(?=[A-Za-z0-9]*[a-z0-9])[A-Za-z0-9]{4,8}$/;
 const SELECTOR_ID = /^[A-Za-z][\w-]{0,48}$/;
+const DYNAMIC_ID = /\d{5,}/;
+
+function stableId(element: Element): string | null {
+  const id = element.getAttribute('id');
+  return id && SELECTOR_ID.test(id) && !DYNAMIC_ID.test(id) ? id : null;
+}
+
+function stableClasses(element: Element): string[] {
+  return Array.from(element.classList).filter(
+    (name) => SELECTOR_CLASS.test(name) && !SELECTOR_UNSTABLE_CLASS.test(name),
+  );
+}
 
 function selectorPart(element: Element): string {
-  const classes = Array.from(element.classList)
-    .filter((name) => SELECTOR_CLASS.test(name))
-    .filter((name) => !SELECTOR_UNSTABLE_CLASS.test(name))
-    .slice(0, 2);
+  const classes = stableClasses(element).slice(0, 2);
   const parent: Element | null = element.parentElement;
   const sameTag = parent
     ? Array.from(parent.children).filter((child: Element) => child.localName === element.localName).indexOf(element) + 1
@@ -477,14 +517,14 @@ function matchesExactlyOne(document: Document, selector: string): boolean {
  * a different element on the next page. Falls back to the full path when nothing is unique.
  */
 export function stableSelector(element: Element): string {
-  const id = element.getAttribute('id');
-  if (id && SELECTOR_ID.test(id)) return `#${id}`;
+  const id = stableId(element);
+  if (id) return `#${id}`;
   const document = element.ownerDocument;
   const parts: string[] = [];
   let current: Element | null = element;
   while (current && current !== document.body && current !== document.documentElement) {
-    const currentId = current.getAttribute('id');
-    if (currentId && SELECTOR_ID.test(currentId)) {
+    const currentId = stableId(current);
+    if (currentId) {
       parts.unshift(`#${currentId}`);
       return parts.join(' > ');
     }
@@ -520,41 +560,138 @@ export function contextFor(element: Element): string {
 }
 
 function itemSignature(element: Element): string {
-  const classes = Array.from(element.classList)
-    .filter((name) => SELECTOR_CLASS.test(name))
-    .filter((name) => !SELECTOR_UNSTABLE_CLASS.test(name))
-    .sort()
-    .slice(0, 2);
+  const classes = stableClasses(element).sort().slice(0, 2);
   return `${element.localName}${classes.map((name) => `.${name}`).join('')}`;
 }
 
+function getRectSafe(element: Element): DOMRect | null {
+  try {
+    return element.getBoundingClientRect();
+  } catch {
+    return null;
+  }
+}
+
+function hasLayoutMetrics(document: Document): boolean {
+  const rect = document.body ? getRectSafe(document.body) : null;
+  return Boolean(rect && (rect.width > 0 || rect.height > 0));
+}
+
+function isInvisibleBox(element: Element, hasLayout: boolean): boolean {
+  if (!hasLayout) return false;
+  const style = getComputedStyleSafe(element);
+  if (style) {
+    if (style.display === 'contents') return false;
+    if (style.opacity === '0') return true;
+  }
+  const rect = getRectSafe(element);
+  return !rect || rect.width <= 2 || rect.height <= 2;
+}
+
+function isBlockLayout(element: Element): boolean {
+  const style = getComputedStyleSafe(element);
+  if (style) {
+    if (style.display === 'contents') return true;
+    if (/^inline/.test(style.display)) return false;
+    if (/^(block|list-item|table|table-row-group|table-header-group|table-footer-group|table-row|table-cell|table-caption|flow-root|flex|grid)$/.test(style.display)) {
+      return true;
+    }
+  }
+  return BLOCK_TAGS.has(element.localName);
+}
+
+function meaningfulChildren(element: Element, hasLayout: boolean): Element[] {
+  const children: Element[] = [];
+  for (const child of Array.from(element.children)) {
+    if (isExcludedElement(child) || isInvisibleBox(child, hasLayout)) continue;
+    if (readableTextLength(child) === 0) continue;
+    children.push(child);
+  }
+  return children;
+}
+
 const LIST_TAGS = new Set(['ul', 'ol', 'dl', 'menu']);
-const MAX_CARD_TEXT = 300;
+const MAX_CARD_TEXT = 400;
 const TABLE_STRUCTURE_TAGS = new Set(['table', 'thead', 'tbody', 'tfoot', 'tr', 'colgroup']);
+
+function commonTagGroup(children: Element[], isList: boolean): { items: Element[]; signature: string } | null {
+  const byTag = new Map<string, Element[]>();
+  for (const child of children) {
+    if (!isList && !isBlockLayout(child)) continue;
+    byTag.set(child.localName, [...(byTag.get(child.localName) ?? []), child]);
+  }
+  let tag = '';
+  let group: Element[] = [];
+  for (const [candidateTag, candidate] of byTag) {
+    if (candidate.length > group.length) {
+      tag = candidateTag;
+      group = candidate;
+    }
+  }
+  if (group.length < (isList ? 2 : 3) || group.length < children.length * 0.6) return null;
+  const classFreq = new Map<string, number>();
+  for (const child of group) {
+    for (const cls of new Set(stableClasses(child))) {
+      classFreq.set(cls, (classFreq.get(cls) ?? 0) + 1);
+    }
+  }
+  const commonClasses = Array.from(classFreq.entries())
+    .filter(([, count]) => count * 5 >= group.length * 4)
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .slice(0, 2)
+    .map(([cls]) => cls)
+    .sort();
+  if (commonClasses.length === 0) {
+    // Without shared classes across 80% of the tag group, fall back to exact signature grouping.
+    const sigGroups = new Map<string, Element[]>();
+    for (const child of group) {
+      const sig = itemSignature(child);
+      sigGroups.set(sig, [...(sigGroups.get(sig) ?? []), child]);
+    }
+    let bestSig = '';
+    let bestItems: Element[] = [];
+    for (const [sig, members] of sigGroups) {
+      if (members.length > bestItems.length) {
+        bestSig = sig;
+        bestItems = members;
+      }
+    }
+    if (bestItems.length < (isList ? 2 : 3) || bestItems.length < children.length * 0.6) return null;
+    return { items: bestItems, signature: bestSig };
+  }
+  const matched = group.filter((child) => {
+    const classes = new Set(stableClasses(child));
+    return commonClasses.every((cls) => classes.has(cls));
+  });
+  if (matched.length < (isList ? 2 : 3) || matched.length < children.length * 0.6) return null;
+  return { items: matched, signature: `${tag}${commonClasses.map((cls) => `.${cls}`).join('')}` };
+}
 
 /**
  * The children of `container` that repeat one shape, such as list items or cards. Table
  * rows are left to `tableColumns`, which also understands cell spans.
  */
-export function repeatedItems(container: Element): Element[] {
+export function repeatedItems(container: Element, hasLayout = hasLayoutMetrics(container.ownerDocument)): Element[] {
   if (TABLE_STRUCTURE_TAGS.has(container.localName)) return [];
-  const children = Array.from(container.children);
-  const groups = new Map<string, Element[]>();
-  for (const child of children) {
-    const signature = itemSignature(child);
-    groups.set(signature, [...(groups.get(signature) ?? []), child]);
-  }
-  let items: Element[] = [];
-  for (const group of groups.values()) {
-    if (group.length > items.length) items = group;
-  }
+  const children = meaningfulChildren(container, hasLayout);
   const isList = LIST_TAGS.has(container.localName);
-  if (items.length < (isList ? 2 : 3) || items.length < children.length * 0.6) return [];
-  // Outside a list, only short items such as cards or rows repeat; the sections of an
-  // article share a tag too, but they are prose, not parts to tell apart.
+  const found = commonTagGroup(children, isList);
+  if (!found) return [];
+  const { items } = found;
+  // Outside a list, only short block items such as cards or rows repeat; the sections of an
+  // article share a tag too, and single-row horizontal badge strips are atomic metadata.
   if (!isList) {
-    const average = items.reduce((total, item) => total + blockText(item).length, 0) / items.length;
+    const average = items.reduce((total, item) => total + readableTextLength(item), 0) / items.length;
     if (average > MAX_CARD_TEXT) return [];
+    if (hasLayout) {
+      const rects = items.map((item) => getRectSafe(item)).filter((rect): rect is DOMRect => rect !== null);
+      if (rects.length > 0) {
+        const maxHeight = Math.max(...rects.map((rect) => rect.height));
+        const minTop = Math.min(...rects.map((rect) => rect.top));
+        const maxTop = Math.max(...rects.map((rect) => rect.top));
+        if (maxHeight <= 36 && maxTop - minTop <= 12) return [];
+      }
+    }
   }
   return items;
 }
@@ -565,23 +702,56 @@ export interface RepeatedScope {
   elements: Element[];
 }
 
+function uniqueSiblingKey(item: Element, aligned: Element[], hasLayout: boolean): string {
+  let maxSigCount = 0;
+  let maxTagCount = 0;
+  const sig = itemSignature(item);
+  for (const siblingItem of aligned) {
+    let sigCount = 0;
+    let tagCount = 0;
+    for (const child of meaningfulChildren(siblingItem, hasLayout)) {
+      if (itemSignature(child) === sig) sigCount += 1;
+      if (child.localName === item.localName) tagCount += 1;
+    }
+    if (sigCount > maxSigCount) maxSigCount = sigCount;
+    if (tagCount > maxTagCount) maxTagCount = tagCount;
+  }
+  return maxSigCount === 1 && (sig.includes('.') || maxTagCount === 1) ? sig : selectorPart(item);
+}
+
 /**
  * The same part in every item of the nearest repeated structure around `element`; the
- * element itself when it is an item. Positions inside an item are kept, so "the date of
- * each entry" does not also take the title.
+ * element itself when it is an item. Positions inside an item are kept when siblings repeat,
+ * while unique classed/tagged parts avoid fragile `:nth-of-type` shifts.
  */
 export function repeatedPartScope(element: Element): RepeatedScope | null {
   const document = element.ownerDocument;
-  const path: string[] = [];
+  const hasLayout = hasLayoutMetrics(document);
+  const steps: Array<{ item: Element }> = [];
   for (let item: Element | null = element; item && item !== document.body; item = item.parentElement) {
     const container: Element | null = item.parentElement;
     if (!container) return null;
-    if (repeatedItems(container).includes(item)) {
-      const selector = [`${stableSelector(container)} > ${itemSignature(item)}`, ...path].join(' > ');
+    const items = repeatedItems(container, hasLayout);
+    if (items.includes(item)) {
+      const group = commonTagGroup(meaningfulChildren(container, hasLayout), LIST_TAGS.has(container.localName));
+      const itemSel = group ? group.signature : itemSignature(item);
+      let aligned = items;
+      const path: string[] = [];
+      for (const step of steps) {
+        const key = uniqueSiblingKey(step.item, aligned, hasLayout);
+        path.push(key);
+        const keySig = key.includes(':nth-of-type(') ? '' : key;
+        aligned = aligned.flatMap((parent) =>
+          meaningfulChildren(parent, hasLayout).filter((child) =>
+            keySig ? itemSignature(child) === keySig : selectorPart(child) === key,
+          ),
+        );
+      }
+      const selector = [`${stableSelector(container)} > ${itemSel}`, ...path].join(' > ');
       const elements = Array.from(document.querySelectorAll(selector));
       return elements.length >= 2 ? { target: { kind: 'selector', selector }, elements } : null;
     }
-    path.unshift(selectorPart(item));
+    steps.unshift({ item });
   }
   return null;
 }
@@ -618,26 +788,34 @@ export function pickerScopes(element: Element): PickerScope[] {
 }
 
 function boxOf(element: Element): Box {
-  try {
-    const rect = element.getBoundingClientRect();
-    return [rect.left, rect.top, rect.width, rect.height];
-  } catch {
-    return [0, 0, 0, 0];
-  }
+  const rect = getRectSafe(element);
+  if (!rect) return [0, 0, 0, 0];
+  return [rect.left, rect.top, rect.width, rect.height];
 }
 
-function densityStats(elements: Element[]): { text: string; linkDensity: number; codeDensity: number } {
+function densityStats(elements: Element[]): { text: string; textLength: number; linkDensity: number; codeDensity: number } {
   let textLength = 0;
   let linkText = 0;
   let codeText = 0;
+  const texts: string[] = [];
   for (const element of elements) {
-    textLength += blockText(element).length;
-    linkText += Array.from(element.querySelectorAll('a')).reduce((total, link) => total + (link.textContent ?? '').length, 0);
-    codeText += Array.from(element.querySelectorAll('code, pre, kbd, samp, var')).reduce((total, code) => total + (code.textContent ?? '').length, 0);
+    const text = readableText(element);
+    if (text) texts.push(text);
+    textLength += text.length;
+    for (const link of Array.from(element.querySelectorAll('a'))) {
+      if (!isExcludedElement(link)) linkText += readableTextLength(link);
+    }
+    for (const code of Array.from(element.querySelectorAll('code, pre, kbd, samp, var'))) {
+      codeText += blockText(code).length;
+    }
   }
   const total = Math.max(1, textLength);
-  const text = elements.map(blockText).filter(Boolean).join(' | ');
-  return { text, linkDensity: linkText / total, codeDensity: codeText / total };
+  return {
+    text: texts.join(' | '),
+    textLength,
+    linkDensity: Math.min(1, linkText / total),
+    codeDensity: Math.min(1, codeText / total),
+  };
 }
 
 function hasOwnText(element: Element): boolean {
@@ -653,52 +831,142 @@ interface RepeatedPart {
   repeat: string;
 }
 
+interface RepeatedStructureResult {
+  items: Element[];
+  parts: RepeatedPart[];
+  rest: Element[];
+}
+
 const MAX_PART_DEPTH = 3;
 
 /**
- * Splits list items into the parts they share. A part present in at least half of the
- * items becomes its own region; a single shared part is entered, since splitting it
- * would only repeat the item.
+ * Splits list items into the parts they share. Unique-signature parts avoid fragile
+ * `:nth-of-type` indices when optional siblings are absent, and a single shared wrapper
+ * is entered up to `MAX_PART_DEPTH`. Parts are verified to resolve to disjoint elements.
  */
-function listParts(container: Element, items: Element[]): RepeatedPart[] {
-  const itemSelector = `${stableSelector(container)} > ${itemSignature(items[0]!)}`;
+function listParts(
+  container: Element,
+  items: Element[],
+  itemSig: string,
+  rest: Element[],
+  hasLayout: boolean,
+): RepeatedPart[] {
+  const restExclusions = rest
+    .filter((sibling) => sibling.localName === items[0]!.localName && !itemSig.includes('.'))
+    .flatMap((sibling) => stableClasses(sibling).slice(0, 1))
+    .filter(Boolean);
+  const notRest = restExclusions.map((cls) => `:not(.${cls})`).join('');
+  const itemSelector = `${stableSelector(container)} > ${itemSig}${notRest}`;
   const describe = (path: string): string =>
     `${path ? `part "${path}" of ` : ''}each of ${items.length} repeated <${items[0]!.localName}> items in <${container.localName}>`;
   const split = (aligned: Element[], path: string[], depth: number): RepeatedPart[] => {
     // Text that sits directly in an item belongs to no part, so splitting would hide it.
     if (aligned.some(hasOwnText)) return [];
+    const visChildrenPerItem = aligned.map((element) => meaningfulChildren(element, hasLayout));
+    const sigCountsMax = new Map<string, number>();
+    const tagCountsMax = new Map<string, number>();
+    for (const kids of visChildrenPerItem) {
+      const localSig = new Map<string, number>();
+      const localTag = new Map<string, number>();
+      for (const child of kids) {
+        const sig = itemSignature(child);
+        localSig.set(sig, (localSig.get(sig) ?? 0) + 1);
+        localTag.set(child.localName, (localTag.get(child.localName) ?? 0) + 1);
+      }
+      for (const [sig, count] of localSig) {
+        sigCountsMax.set(sig, Math.max(sigCountsMax.get(sig) ?? 0, count));
+      }
+      for (const [tag, count] of localTag) {
+        tagCountsMax.set(tag, Math.max(tagCountsMax.get(tag) ?? 0, count));
+      }
+    }
+    const keyOf = (child: Element): string => {
+      const sig = itemSignature(child);
+      if ((sigCountsMax.get(sig) ?? 0) === 1 && (sig.includes('.') || (tagCountsMax.get(child.localName) ?? 0) === 1)) {
+        return sig;
+      }
+      return selectorPart(child);
+    };
     const groups = new Map<string, Element[]>();
-    for (const element of aligned) {
-      for (const child of Array.from(element.children)) {
-        if (isExcludedElement(child) || blockText(child) === '') continue;
-        const key = selectorPart(child);
+    for (const kids of visChildrenPerItem) {
+      for (const child of kids) {
+        const key = keyOf(child);
         groups.set(key, [...(groups.get(key) ?? []), child]);
       }
     }
-    const shared = Array.from(groups.entries()).filter(([, elements]) => elements.length * 2 >= items.length);
-    if (shared.length === 1 && depth < MAX_PART_DEPTH) {
-      const [key, elements] = shared[0]!;
+    const coreShared = Array.from(groups.entries()).filter(
+      ([, elements]) => elements.length >= 2 && elements.length * 2 >= items.length,
+    );
+    if (coreShared.length === 1 && depth < MAX_PART_DEPTH) {
+      const [key, elements] = coreShared[0]!;
       return split(elements, [...path, key], depth + 1);
     }
-    if (shared.length < 2) return [];
-    return shared.map(([key, elements]) => {
-      const partPath = [...path, key];
+    const shared = Array.from(groups.entries()).filter(([key, elements]) => {
+      if (elements.length < 2) return false;
+      if (elements.length * 2 >= items.length) return true;
+      return !key.includes(':nth-of-type(') && key.includes('.') && elements.length >= Math.max(3, Math.ceil(items.length * 0.25));
+    });
+    const multiPartItems = visChildrenPerItem.filter((kids) => kids.length >= 2).length;
+    if (shared.length < 2 || multiPartItems * 2 < aligned.length) return [];
+    const totalItemText = aligned.reduce((total, element) => total + readableTextLength(element), 0);
+    const coveredText = shared.reduce(
+      (total, [, elements]) => total + elements.reduce((sum, element) => sum + readableTextLength(element), 0),
+      0,
+    );
+    if (totalItemText > 0 && coveredText / totalItemText < 0.75) return [];
+
+    // Qualify any unclassed `:nth-of-type` part so it cannot match classed sibling parts
+    // when earlier optional siblings are omitted in some items.
+    const classedByTag = new Map<string, string[]>();
+    for (const [key, elements] of shared) {
+      const first = elements[0]!;
+      const classes = stableClasses(first);
+      if (classes.length > 0 && key.includes('.')) {
+        classedByTag.set(first.localName, [...(classedByTag.get(first.localName) ?? []), classes[0]!]);
+      }
+    }
+    const parts = shared.map(([key, elements]) => {
+      let partKey = key;
+      const first = elements[0]!;
+      if (!key.includes('.') && key.includes(':nth-of-type(')) {
+        const exclude = Array.from(new Set(classedByTag.get(first.localName) ?? []));
+        if (exclude.length > 0) partKey = `${key}${exclude.map((cls) => `:not(.${cls})`).join('')}`;
+      }
+      const partPath = [...path, partKey];
+      const selector = [itemSelector, ...partPath].join(' > ');
+      let resolved: Element[];
+      try {
+        resolved = Array.from(container.ownerDocument.querySelectorAll(selector));
+      } catch {
+        resolved = elements;
+      }
       return {
-        target: { kind: 'selector', selector: [itemSelector, ...partPath].join(' > ') },
-        occurrences: elements,
+        target: { kind: 'selector' as const, selector },
+        occurrences: resolved.length > 0 ? resolved : elements,
         repeat: describe(partPath.join(' > ')),
       };
     });
+
+    // Reject if any two parts still overlap or touch a non-matching sibling.
+    const seen = new Set<Element>();
+    for (const part of parts) {
+      for (const el of part.occurrences) {
+        if (seen.has(el) || rest.some((sibling) => sibling === el || sibling.contains(el))) return [];
+        seen.add(el);
+      }
+    }
+    return parts;
   };
   return split(items, [], 0);
 }
 
 function tableParts(table: Element): RepeatedPart[] {
   const { rows, columns } = tableColumns(table);
+  if (rows < 2) return [];
   const selector = stableSelector(table);
   const filled = columns
     .map((cells, column) => ({ cells, column }))
-    .filter(({ cells }) => cells.some((cell) => blockText(cell) !== ''));
+    .filter(({ cells }) => cells.filter((cell) => readableTextLength(cell) > 0).length >= 2);
   if (filled.length < 2) return [];
   return filled.map(({ cells, column }) => {
     const header = cells.find((cell) => cell.localName === 'th');
@@ -710,15 +978,40 @@ function tableParts(table: Element): RepeatedPart[] {
   });
 }
 
-/** The parts of `element` that may each need their own action, or none when it is uniform. */
-function repeatedParts(element: Element): RepeatedPart[] {
-  if (element.localName === 'table') return tableParts(element);
-  const items = repeatedItems(element);
-  return items.length > 0 ? listParts(element, items) : [];
+/** The parts of `element` that may each need their own action, plus any non-matching siblings. */
+function repeatedStructure(element: Element, hasLayout: boolean): RepeatedStructureResult | null {
+  if (element.localName === 'table') {
+    const parts = tableParts(element);
+    return parts.length > 0 ? { items: [], parts, rest: [] } : null;
+  }
+  const children = meaningfulChildren(element, hasLayout);
+  const found = commonTagGroup(children, LIST_TAGS.has(element.localName));
+  if (!found) return null;
+  const { items, signature } = found;
+  if (!LIST_TAGS.has(element.localName)) {
+    const average = items.reduce((total, item) => total + readableTextLength(item), 0) / items.length;
+    if (average > MAX_CARD_TEXT) return null;
+    if (hasLayout) {
+      const rects = items.map((item) => getRectSafe(item)).filter((rect): rect is DOMRect => rect !== null);
+      if (rects.length > 0) {
+        const maxHeight = Math.max(...rects.map((rect) => rect.height));
+        const minTop = Math.min(...rects.map((rect) => rect.top));
+        const maxTop = Math.max(...rects.map((rect) => rect.top));
+        if (maxHeight <= 36 && maxTop - minTop <= 12) return null;
+      }
+    }
+  }
+  const itemSet = new Set(items);
+  const rest = children.filter((child) => !itemSet.has(child));
+  const parts = listParts(element, items, signature, rest, hasLayout);
+  if (parts.length === 0) return null;
+  return { items, parts, rest };
 }
 
 /** Each repeated occurrence gets its own outline, but a long list only shows its first ones. */
 const MAX_OUTLINED_OCCURRENCES = 8;
+const PROSE_CHILD_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'pre', 'ul', 'ol', 'dl', 'figure', 'hr']);
+const LEAF_PROSE_TAGS = new Set(['p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote']);
 
 function majorityAction(elements: Element[], index: RuleIndex): RegionAction {
   const counts = new Map<RegionAction, number>();
@@ -737,65 +1030,403 @@ function majorityAction(elements: Element[], index: RuleIndex): RegionAction {
   return best;
 }
 
-/**
- * Regions worth a judgement call: the boundaries where the inherited action changes, or
- * where a structural decision such as "this is navigation" is about to be applied. A list
- * or table whose items have several parts is split into one region per part (a column,
- * the date of every entry), since each part can need a different action; the container
- * itself is not asked, so the outlines never overlap.
- */
-export function collectRegions(document: Document, index: RuleIndex, limit = 30): RegionInfo[] {
-  const regions: RegionInfo[] = [];
-  if (!document.body) return regions;
+function isInteractiveForm(element: Element): boolean {
+  if (element.localName !== 'form') return false;
+  if (element.getAttribute('role') === 'search') return true;
+  return Boolean(element.querySelector('input:not([type="hidden"]):not([type="submit"]), select, textarea'));
+}
+
+function isProseContainer(element: Element, hasLayout: boolean): boolean {
+  const kids = meaningfulChildren(element, hasLayout);
+  if (kids.length === 0) return true;
+  const total = Math.max(1, readableTextLength(element));
+  let proseCount = 0;
+  let proseLen = 0;
+  let sectionCount = 0;
+  for (const child of kids) {
+    if (PROSE_CHILD_TAGS.has(child.localName)) {
+      if (LIST_TAGS.has(child.localName) && repeatedStructure(child, hasLayout)) continue;
+      proseCount += 1;
+      proseLen += readableTextLength(child);
+    } else if (child.localName === 'section') {
+      sectionCount += 1;
+    }
+  }
+  if (proseCount >= 2 && proseLen / total >= 0.5) return true;
+  if (sectionCount >= 2 && sectionCount >= kids.length * 0.6 && total >= 400) return true;
+  return false;
+}
+
+function isRepeatingStream(element: Element, hasLayout: boolean): boolean {
+  const kids = meaningfulChildren(element, hasLayout);
+  if (kids.length < 3) return false;
+  const counts = new Map<string, number>();
+  for (const child of kids) {
+    const sig = itemSignature(child);
+    counts.set(sig, (counts.get(sig) ?? 0) + 1);
+  }
+  let bestSig = '';
+  let bestCount = 0;
+  for (const [sig, count] of counts) {
+    if (count > bestCount) {
+      bestSig = sig;
+      bestCount = count;
+    }
+  }
+  if (bestCount < 3 || bestCount < kids.length * 0.6) return false;
+  return bestSig.includes('.') || bestSig === 'li' || bestSig === 'article' || bestSig === 'dd';
+}
+
+function hasMultiColumnLayout(kids: Element[], hasLayout: boolean): boolean {
+  if (!hasLayout || kids.length < 2) return false;
+  const rects = kids
+    .map((child) => getRectSafe(child))
+    .filter((rect): rect is DOMRect => rect !== null && rect.width > 0 && rect.height > 0);
+  for (let i = 0; i < rects.length; i += 1) {
+    for (let j = i + 1; j < rects.length; j += 1) {
+      const a = rects[i]!;
+      const b = rects[j]!;
+      const hGap = Math.max(a.left, b.left) - Math.min(a.right, b.right);
+      const vOverlap = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top);
+      const minHeight = Math.min(a.height, b.height);
+      if (hGap >= -8 && vOverlap >= Math.min(120, minHeight * 0.4)) {
+        if (Math.max(a.height, b.height) >= 200 && minHeight >= 120 && Math.min(a.width, b.width) >= 150) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function hasHeterogeneousChildren(element: Element, kids: Element[], bodyLength: number): boolean {
+  if (kids.length < 2) return false;
+  const stats = kids.map((child) => ({ child, ...densityStats([child]) }));
+  const hasProse = stats.some((stat) => stat.textLength >= 150 && stat.linkDensity < 0.35);
+  const hasChrome = stats.some((stat) => isInteractiveForm(stat.child) || (stat.linkDensity >= 0.55 && stat.textLength >= 10));
+  if (hasProse && hasChrome) return true;
+  const allContainers = kids.every((child) => !PROSE_CHILD_TAGS.has(child.localName));
+  if (allContainers && readableTextLength(element) / Math.max(1, bodyLength) >= 0.5) {
+    const largeKids = stats.filter((stat) => stat.textLength >= 100 || stat.linkDensity >= 0.5);
+    if (
+      largeKids.length >= 2 &&
+      (hasChrome || stats.some((stat) => stat.child.matches('header,footer,nav,aside,main,article') || isInteractiveForm(stat.child)))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+interface PartitionEntry {
+  info: RegionInfo;
+  elements: Element[];
+}
+
+function buildRuleAncestors(index: RuleIndex): Set<Element> {
+  const ancestors = new Set<Element>();
+  for (const element of index.rules.keys()) {
+    for (let current = element.parentElement; current; current = current.parentElement) {
+      ancestors.add(current);
+    }
+  }
+  return ancestors;
+}
+
+function regionConfidence(
+  elements: Element[],
+  action: RegionAction,
+  index: RuleIndex,
+  stats: { textLength: number; linkDensity: number },
+): number {
+  if (elements.every((element) => index.rules.has(element))) return 0.95;
+  if (action === 'skip') {
+    const first = elements[0]!;
+    const unambiguousLandmark =
+      first.matches(LAYOUT_SKIP_SELECTOR) ||
+      ((first.localName === 'header' || first.localName === 'footer') && !first.closest('article, main, [role="main"]'));
+    if (unambiguousLandmark) return 0.9;
+    if (isChromeClass(first, LAYOUT_UI_TOKENS) && (stats.textLength < 400 || stats.linkDensity >= 0.45)) return 0.9;
+  }
+  return 0.6;
+}
+
+function selectOutlineBoxes(elements: Element[], hasLayout: boolean): Box[] {
+  if (!hasLayout) return elements.slice(0, MAX_OUTLINED_OCCURRENCES).map(boxOf);
+  const visible = elements.filter((element) => {
+    const rect = getRectSafe(element);
+    return Boolean(rect && rect.width > 1 && rect.height > 1);
+  });
+  const chosen = visible.length > 0 ? visible : elements;
+  return chosen.slice(0, MAX_OUTLINED_OCCURRENCES).map(boxOf);
+}
+
+function partitionRegionEntries(document: Document, index: RuleIndex, limit: number): PartitionEntry[] {
+  const entries: PartitionEntry[] = [];
+  if (!document.body) return entries;
   resetReadableLengths();
-  const push = (
+  const hasLayout = hasLayoutMetrics(document);
+  const bodyLength = Math.max(1, readableTextLength(document.body));
+  const ruleAncestors = buildRuleAncestors(index);
+  const boundaryCache = new WeakMap<Element, boolean>();
+
+  const hasRuleInSubtree = (element: Element): boolean =>
+    index.rules.has(element) || ruleAncestors.has(element);
+
+  const makeEntry = (
     elements: Element[],
     target: RegionTarget,
     action: RegionAction,
+    level: number,
     repeat?: string,
-  ): void => {
-    if (regions.length >= limit) return;
-    const first = elements[0]!;
+    overrideConfidence?: number,
+  ): PartitionEntry | null => {
     const stats = densityStats(elements);
-    regions.push({
-      id: `r${regions.length}`,
-      target,
-      tag: first.localName,
-      role: first.getAttribute('role') ?? undefined,
-      level: 0,
-      boxes: elements.slice(0, MAX_OUTLINED_OCCURRENCES).map(boxOf),
-      repeat,
-      text: stats.text.slice(0, 80),
-      linkDensity: stats.linkDensity,
-      codeDensity: stats.codeDensity,
-      action,
-      confidence: elements.every((element) => index.rules.has(element)) ? 0.9 : 0.6,
-      mixed: stats.linkDensity > 0.2 && stats.linkDensity < 0.6,
-    });
+    if (stats.text.trim() === '' || !/\p{L}/u.test(stats.text)) return null;
+    const first = elements[0]!;
+    return {
+      elements,
+      info: {
+        id: '',
+        target,
+        tag: first.localName,
+        role: first.getAttribute('role') ?? undefined,
+        level,
+        boxes: selectOutlineBoxes(elements, hasLayout),
+        repeat,
+        text: stats.text.slice(0, 80),
+        linkDensity: stats.linkDensity,
+        codeDensity: stats.codeDensity,
+        action,
+        confidence: overrideConfidence ?? regionConfidence(elements, action, index, stats),
+        mixed: stats.linkDensity > 0.2 && stats.linkDensity < 0.6,
+      },
+    };
   };
-  const visit = (element: Element, inherited: RegionAction): void => {
-    if (regions.length >= limit) return;
-    if (isExcludedElement(element)) return;
-    const action = effectiveAction(element, index);
-    if (action === 'skip') return;
-    const parts = repeatedParts(element);
-    if (parts.length > 0) {
-      for (const part of parts) {
-        const partAction = majorityAction(part.occurrences, index);
-        if (partAction !== 'skip') push(part.occurrences, part.target, partAction, part.repeat);
+
+  const collectRuleExceptions = (root: Element, rootAction: RegionAction): PartitionEntry[] => {
+    if (!ruleAncestors.has(root)) return [];
+    const exceptions: PartitionEntry[] = [];
+    const walk = (node: Element, inherited: RegionAction): void => {
+      for (const child of Array.from(node.children)) {
+        if (isExcludedElement(child) || isInvisibleBox(child, hasLayout)) continue;
+        if (!hasRuleInSubtree(child)) continue;
+        const rule = index.rules.get(child);
+        if (rule) {
+          const nextAction = effectiveAction(child, index);
+          if (nextAction !== inherited) {
+            const entry = makeEntry([child], { kind: 'selector', selector: stableSelector(child) }, nextAction, 1);
+            if (entry) exceptions.push(entry);
+          }
+          walk(child, nextAction);
+        } else {
+          walk(child, inherited);
+        }
       }
-      return;
-    }
-    if (action !== inherited) push([element], { kind: 'selector', selector: stableSelector(element) }, action);
-    const nextInherited = action === 'descend' ? inherited : action;
-    for (const child of Array.from(element.children)) {
-      if (isBlockElement(child)) visit(child, nextInherited);
-    }
+    };
+    walk(root, rootAction);
+    return exceptions;
   };
-  for (const child of Array.from(document.body.children)) {
-    if (isBlockElement(child)) visit(child, 'descend');
+
+  const containsBoundary = (element: Element): boolean => {
+    const cached = boundaryCache.get(element);
+    if (cached !== undefined) return cached;
+    let result = false;
+    const selfLen = Math.max(1, readableTextLength(element));
+    const proseSelf = isProseContainer(element, hasLayout);
+    const check = (node: Element, depth: number): void => {
+      if (result || depth > 14) return;
+      for (const child of Array.from(node.children)) {
+        if (isExcludedElement(child) || isInvisibleBox(child, hasLayout) || readableTextLength(child) === 0) continue;
+        if (index.rules.has(child)) {
+          result = true;
+          return;
+        }
+        if (isLayoutSkip(child)) {
+          const rect = getRectSafe(child);
+          if (!hasLayout || (rect && rect.width >= 30 && rect.height >= 20)) {
+            result = true;
+            return;
+          }
+        }
+        if (isStructuralTranslate(child)) {
+          result = true;
+          return;
+        }
+        if (isInteractiveForm(child) && readableTextLength(child) >= 10) {
+          result = true;
+          return;
+        }
+        if (repeatedStructure(child, hasLayout)) {
+          const share = readableTextLength(child) / selfLen;
+          if (!proseSelf || share >= 0.35) {
+            result = true;
+            return;
+          }
+        }
+        check(child, depth + 1);
+      }
+    };
+    check(element, 0);
+    boundaryCache.set(element, result);
+    return result;
+  };
+
+  const collect = (element: Element, branchDepth: number): PartitionEntry[] => {
+    if (entries.length >= limit) return [];
+    if (isExcludedElement(element) || isInvisibleBox(element, hasLayout)) return [];
+    if (readableTextLength(element) === 0) return [];
+
+    // 1. Explicit rule stops descent; nested overrides surface as level-1 exceptions.
+    const explicit = index.rules.get(element);
+    if (explicit) {
+      const action = effectiveAction(element, index);
+      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
+      return [...(entry ? [entry] : []), ...collectRuleExceptions(element, action)];
+    }
+
+    // 2. Site-level skip landmark forms an atomic region; forced overrides inside surface at level 1.
+    if (isLayoutSkip(element)) {
+      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, 'skip', 0);
+      return [...(entry ? [entry] : []), ...collectRuleExceptions(element, 'skip')];
+    }
+
+    // 3. display: contents introduces no box of its own.
+    const style = getComputedStyleSafe(element);
+    if (style && style.display === 'contents') {
+      return meaningfulChildren(element, hasLayout).flatMap((child) => collect(child, branchDepth));
+    }
+
+    // 4. Repeated structure (table columns or card/list shared parts) + non-matching siblings in DOM order.
+    const repeated = repeatedStructure(element, hasLayout);
+    if (repeated) {
+      const out: PartitionEntry[] = [];
+      if (repeated.parts.length > 0 && repeated.items.length === 0) {
+        // Table parts
+        for (const part of repeated.parts) {
+          const action = majorityAction(part.occurrences, index);
+          const entry = makeEntry(part.occurrences, part.target, action, 0, part.repeat);
+          if (entry) out.push(entry);
+        }
+        return out;
+      }
+      const restSet = new Set(repeated.rest);
+      let emittedParts = false;
+      for (const child of meaningfulChildren(element, hasLayout)) {
+        if (restSet.has(child)) {
+          out.push(...collect(child, branchDepth + 1));
+          continue;
+        }
+        if (!emittedParts) {
+          emittedParts = true;
+          for (const part of repeated.parts) {
+            const action = majorityAction(part.occurrences, index);
+            const entry = makeEntry(part.occurrences, part.target, action, 0, part.repeat);
+            if (entry) out.push(entry);
+          }
+        }
+      }
+      return out;
+    }
+
+    const kids = meaningfulChildren(element, hasLayout);
+    const own = hasOwnText(element);
+
+    // 5. Single-child transparent block wrapper -> unwrap without deepening layout branch count,
+    //    unless a content landmark wraps a single prose leaf (keep `article`/`main` over `p`).
+    if (
+      !own &&
+      kids.length === 1 &&
+      isBlockLayout(kids[0]!) &&
+      !(isStructuralTranslate(element) && LEAF_PROSE_TAGS.has(kids[0]!.localName))
+    ) {
+      return collect(kids[0]!, branchDepth);
+    }
+
+    // 6. Scalable stream guard: repeating classed items without uniform parts stay one region.
+    if (isRepeatingStream(element, hasLayout) && !hasRuleInSubtree(element)) {
+      const action = effectiveAction(element, index);
+      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
+      return entry ? [entry] : [];
+    }
+
+    // 7. Split only on semantic/layout/heterogeneity boundaries, never exploding prose.
+    const prose = isProseContainer(element, hasLayout);
+    const proseLeaves = kids.filter((child) => PROSE_CHILD_TAGS.has(child.localName)).length;
+    if (prose && proseLeaves > 6) {
+      const action = effectiveAction(element, index);
+      const out: PartitionEntry[] = [];
+      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
+      if (entry) out.push(entry);
+      for (const child of kids) {
+        if (isLayoutSkip(child) && !index.rules.has(child)) {
+          const skipEntry = makeEntry([child], { kind: 'selector', selector: stableSelector(child) }, 'skip', 1);
+          if (skipEntry) out.push(skipEntry);
+        }
+      }
+      out.push(...collectRuleExceptions(element, action));
+      return out;
+    }
+
+    const shouldSplit =
+      branchDepth < 10 &&
+      !own &&
+      kids.length >= 2 &&
+      (
+        (!prose && containsBoundary(element)) ||
+        (prose && kids.some((child) => isLayoutSkip(child) || isStructuralTranslate(child))) ||
+        (!prose && repeatedItems(element, hasLayout).length === 0 && hasMultiColumnLayout(kids, hasLayout)) ||
+        (!prose && hasHeterogeneousChildren(element, kids, bodyLength))
+      );
+
+    if (shouldSplit) {
+      const childrenEntries = kids.flatMap((child) => collect(child, branchDepth + 1));
+      if (
+        childrenEntries.length >= 2 &&
+        childrenEntries.every((entry) => entry.info.level === 0 && entry.info.action === 'skip') &&
+        !index.forcedPaths.has(element) &&
+        !hasRuleInSubtree(element)
+      ) {
+        const merged = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, 'skip', 0, undefined, 0.9);
+        if (merged) return [merged];
+      }
+      return childrenEntries;
+    }
+
+    // 8. Stop at semantic leaf region + any nested rule exceptions.
+    const action = effectiveAction(element, index);
+    const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
+    return [...(entry ? [entry] : []), ...collectRuleExceptions(element, action)];
+  };
+
+  for (const child of meaningfulChildren(document.body, hasLayout)) {
+    entries.push(...collect(child, 0));
+    if (entries.length >= limit) break;
   }
-  return regions;
+  return entries.slice(0, limit);
+}
+
+/**
+ * Non-overlapping semantic region partitioning used by both Gemini decision collection and
+ * the on-page region editor.
+ */
+export function partitionRegions(document: Document, index: RuleIndex, limit = 60): RegionInfo[] {
+  return partitionRegionEntries(document, index, limit).map((entry, idx) => ({
+    ...entry.info,
+    id: `r${idx}`,
+  }));
+}
+
+/**
+ * Regions worth a judgement call: non-overlapping semantic regions excluding high-confidence
+ * structural chrome (`skip` with confidence >= 0.85) and level-1 manual exceptions.
+ */
+export function collectRegions(document: Document, index: RuleIndex, limit = 30): RegionInfo[] {
+  return partitionRegionEntries(document, index, limit * 2)
+    .map((entry) => entry.info)
+    .filter((region) => region.level === 0 && !(region.action === 'skip' && region.confidence >= 0.85))
+    .slice(0, limit)
+    .map((region, idx) => ({ ...region, id: `r${idx}` }));
 }
 
 export function needsDecision(region: RegionInfo): boolean {
@@ -803,74 +1434,18 @@ export function needsDecision(region: RegionInfo): boolean {
 }
 
 /**
- * The regions the on-page preview outlines: every place where the page switches between
- * translated and left alone, including the areas that are left alone. `collectRegions`
- * only reports the regions that still need a decision, so it drops skipped chrome; a
- * preview has to show that chrome. A region whose text is entirely inside a skipped
- * subtree is reported as skipped as well, because switching it on means forcing that text
- * into translation.
+ * The regions the on-page preview outlines: the unified semantic partition with each region's
+ * effective enabled/skip state resolved against the current rules and translatable text.
  */
 export function collectPreviewRegions(document: Document, index: RuleIndex, limit = 60): RegionInfo[] {
-  const regions: RegionInfo[] = [];
-  if (!document.body) return regions;
-  resetReadableLengths();
-  const push = (elements: Element[], target: RegionTarget, action: RegionAction, repeat?: string): void => {
-    if (regions.length >= limit) return;
-    const first = elements[0]!;
-    const stats = densityStats(elements);
-    if (stats.text.trim() === '') return;
-    const enabled = action !== 'skip' &&
-      elements.some((element) => translatableText(element, index).trim() !== '');
-    regions.push({
-      id: `r${regions.length}`,
-      target,
-      tag: first.localName,
-      role: first.getAttribute('role') ?? undefined,
-      level: 0,
-      boxes: elements.slice(0, MAX_OUTLINED_OCCURRENCES).map(boxOf),
-      repeat,
-      text: stats.text.slice(0, 80),
-      linkDensity: stats.linkDensity,
-      codeDensity: stats.codeDensity,
-      action: enabled ? 'translate' : 'skip',
-      confidence: elements.every((element) => index.rules.has(element)) ? 0.9 : 0.6,
-      mixed: stats.linkDensity > 0.2 && stats.linkDensity < 0.6,
+  return partitionRegionEntries(document, index, limit)
+    .map((entry, idx) => {
+      const enabled = entry.info.action !== 'skip' &&
+        entry.elements.some((element) => translatableText(element, index).trim() !== '');
+      return {
+        ...entry.info,
+        id: `r${idx}`,
+        action: enabled ? 'translate' as const : 'skip' as const,
+      };
     });
-  };
-  const visit = (element: Element, inherited: RegionAction): void => {
-    if (regions.length >= limit) return;
-    if (isExcludedElement(element)) return;
-    const action = effectiveAction(element, index);
-    if (action === 'skip') {
-      if (inherited !== 'skip') push([element], { kind: 'selector', selector: stableSelector(element) }, 'skip');
-      // A manual translate rule inside a skipped area has to stay reachable, so follow the
-      // forced path down instead of dropping the subtree.
-      for (const child of Array.from(element.children)) {
-        if (index.forced.has(child) || index.forcedPaths.has(child)) visit(child, 'skip');
-      }
-      return;
-    }
-    const parts = repeatedParts(element);
-    if (parts.length > 0) {
-      for (const part of parts) {
-        push(part.occurrences, part.target, majorityAction(part.occurrences, index), part.repeat);
-      }
-      return;
-    }
-    // The page defaults to translating what no rule mentions, so a top-level wrapper with
-    // no opinion of its own is a translated region too; below it, only changes of action
-    // are regions.
-    const isTopLevel = element.parentElement === document.body;
-    if (action !== inherited || (isTopLevel && action === 'descend')) {
-      push([element], { kind: 'selector', selector: stableSelector(element) }, action);
-    }
-    const nextInherited = action === 'descend' ? inherited : action;
-    for (const child of Array.from(element.children)) {
-      if (isBlockElement(child)) visit(child, nextInherited);
-    }
-  };
-  for (const child of Array.from(document.body.children)) {
-    if (isBlockElement(child)) visit(child, 'descend');
-  }
-  return regions;
 }

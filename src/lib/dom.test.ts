@@ -7,6 +7,7 @@ import {
   findTranslatableUnits,
   pageOptOut,
   pageScope,
+  partitionRegions,
   pickerScopes,
   stableSelector,
   tableColumns,
@@ -203,15 +204,12 @@ describe('table columns', () => {
 });
 
 describe('collectRegions', () => {
-  /** The regions below `main`, which is itself one region because it switches to translate. */
-  const regionsOf = (html: string) => {
+  const regionsOf = (html: string, rules: RegionRule[] = []) => {
     document.body.innerHTML = `<main>${html}</main>`;
-    const [main, ...rest] = collectRegions(document, buildRuleIndex(document, []));
-    expect(main?.target).toEqual({ kind: 'selector', selector: 'main:nth-of-type(1)' });
-    return rest;
+    return collectRegions(document, buildRuleIndex(document, rules));
   };
 
-  it('splits a table into one region per column', () => {
+  it('splits a table into one region per column without keeping an overlapping main', () => {
     const regions = regionsOf(`<table id="files">
       <tr><th>Name</th><th>Message</th></tr>
       <tr><td>src</td><td>Initial commit of the project</td></tr>
@@ -225,14 +223,14 @@ describe('collectRegions', () => {
     expect(regions[0]?.repeat).toContain('headed "Name"');
   });
 
-  it('splits list items into the parts they share', () => {
+  it('splits list items into the parts they share using unique signatures', () => {
     const regions = regionsOf(`<ul id="feed">
       <li><h3>First post title</h3><p>First post summary text.</p></li>
       <li><h3>Second post title</h3><p>Second post summary text.</p></li>
       <li><h3>Third post title</h3><p>Third post summary text.</p></li>
     </ul>`);
     const selectors = regions.map((region) => region.target.kind === 'selector' ? region.target.selector : '');
-    expect(selectors).toEqual(['#feed > li > h3:nth-of-type(1)', '#feed > li > p:nth-of-type(1)']);
+    expect(selectors).toEqual(['#feed > li > h3', '#feed > li > p']);
     expect(regions.every((region) => region.boxes.length === 3)).toBe(true);
     for (const selector of selectors) expect(document.querySelectorAll(selector)).toHaveLength(3);
   });
@@ -244,25 +242,49 @@ describe('collectRegions', () => {
       <div class="card"><a href="/3"><b>Three</b><span>Third card body</span></a></div>
     </div>`);
     expect(regions.map((region) => region.target)).toEqual([
-      { kind: 'selector', selector: '#cards > div.card > a:nth-of-type(1) > b:nth-of-type(1)' },
-      { kind: 'selector', selector: '#cards > div.card > a:nth-of-type(1) > span:nth-of-type(1)' },
+      { kind: 'selector', selector: '#cards > div.card > a > b' },
+      { kind: 'selector', selector: '#cards > div.card > a > span' },
     ]);
   });
 
-  it('keeps a list of plain items whole', () => {
-    expect(regionsOf('<ul><li>Check the lag.</li><li>Verify writes.</li></ul>')).toEqual([]);
+  it('keeps a list of plain items as one whole region', () => {
+    const regions = regionsOf('<ul><li>Check the lag.</li><li>Verify writes.</li></ul>');
+    expect(regions).toHaveLength(1);
+    expect(regions[0]?.tag).toBe('ul');
   });
 
-  it('keeps items whose text sits outside any part whole', () => {
-    expect(regionsOf('<ul><li><b>Step</b> check the lag.</li><li><b>Step</b> verify writes.</li></ul>')).toEqual([]);
+  it('keeps items whose text sits outside any part as one whole region', () => {
+    const regions = regionsOf('<ul><li><b>Step</b> check the lag.</li><li><b>Step</b> verify writes.</li></ul>');
+    expect(regions).toHaveLength(1);
+    expect(regions[0]?.tag).toBe('ul');
   });
 
   it('does not split the sections of an article', () => {
     const paragraph = 'Long prose paragraph. '.repeat(20);
-    expect(regionsOf(`
+    const regions = regionsOf(`
       <section><h2>One</h2><p>${paragraph}</p></section>
       <section><h2>Two</h2><p>${paragraph}</p></section>
-      <section><h2>Three</h2><p>${paragraph}</p></section>`)).toEqual([]);
+      <section><h2>Three</h2><p>${paragraph}</p></section>`);
+    expect(regions).toHaveLength(1);
+    expect(regions[0]?.tag).toBe('main');
+  });
+
+  it('produces decision regions for non-semantic div layouts without landmarks', () => {
+    document.body.innerHTML = `
+      <div class="page">
+        <div class="top"><a href="/">Home</a> <a href="/docs">Docs</a> <a href="/blog">Blog</a></div>
+        <div class="body">
+          <p>${'Detailed technical explanation for readers. '.repeat(4)}</p>
+          <p>${'Additional paragraph so the prose container stays unified. '.repeat(4)}</p>
+        </div>
+        <div class="bottom"><a href="/privacy">Privacy</a> <a href="/terms">Terms</a></div>
+      </div>`;
+    const regions = collectRegions(document, buildRuleIndex(document, []));
+    expect(regions.map((region) => region.target)).toEqual([
+      { kind: 'selector', selector: 'div.top:nth-of-type(1)' },
+      { kind: 'selector', selector: 'div.body:nth-of-type(2)' },
+      { kind: 'selector', selector: 'div.bottom:nth-of-type(3)' },
+    ]);
   });
 });
 
@@ -288,35 +310,125 @@ describe('collectPreviewRegions', () => {
     ]);
   });
 
-  it('treats a top-level wrapper with no opinion as translated', () => {
-    const regions = regionsOf('<div id="root"><h1>Title</h1><p>Body copy.</p><nav><a href="/">Home</a></nav></div>');
+  it('unwraps top-level SPA wrappers and splits on chrome boundaries without overlapping', () => {
+    const regions = regionsOf(`
+      <div id="__nuxt">
+        <div class="layout">
+          <header>Site Name</header>
+          <main><article><h1>Title</h1><p>Body copy for the article.</p></article></main>
+          <footer>Legal</footer>
+        </div>
+      </div>`);
     expect(shape(regions)).toEqual([
-      ['div', 'translate'],
-      ['nav', 'skip'],
+      ['header', 'skip'],
+      ['article', 'translate'],
+      ['footer', 'skip'],
     ]);
   });
 
-  it('shows a skipped block inside translated content', () => {
-    const regions = regionsOf('<main><p>Body copy.</p><aside>Related links</aside></main>');
+  it('splits mixed main containers into non-overlapping regions', () => {
+    const regions = regionsOf(`
+      <main>
+        <nav><a href="/">Tab A</a><a href="/b">Tab B</a></nav>
+        <form role="search"><input type="search"><button>Find</button></form>
+        <article><p>${'Article prose content. '.repeat(8)}</p></article>
+        <aside><a href="/r">Related link</a></aside>
+      </main>`);
     expect(shape(regions)).toEqual([
-      ['main', 'translate'],
+      ['nav', 'skip'],
+      ['form', 'skip'],
+      ['article', 'translate'],
       ['aside', 'skip'],
     ]);
+    expect(regions.some((region) => region.tag === 'main')).toBe(false);
   });
 
-  it('keeps a manually translated element inside skipped chrome', () => {
-    const regions = regionsOf(
-      '<nav><span class="force-me">Force this</span><a href="/">Home</a></nav>',
-      [rule('.force-me', 'translate')],
-    );
-    expect(shape(regions)).toEqual([
-      ['nav', 'skip'],
-      ['span', 'translate'],
+  it('keeps flat prose containers with many paragraphs whole and surfaces direct chrome at level 1', () => {
+    const paragraphs = Array.from({ length: 8 }, (_, idx) => `<p>Paragraph ${idx + 1} with enough readable prose.</p>`).join('');
+    const regions = regionsOf(`<main><nav class="breadcrumbs"><a href="/">Home</a></nav>${paragraphs}</main>`);
+    expect(regions.map((region) => [region.tag, region.action, region.level])).toEqual([
+      ['main', 'translate', 0],
+      ['nav', 'skip', 1],
     ]);
-    expect(document.querySelectorAll(regions[1]!.target.kind === 'selector' ? regions[1]!.target.selector : '')).toHaveLength(1);
   });
 
-  it('does not walk into skipped chrome', () => {
+  it('keeps a classed repeating stream as one scalable region when items lack uniform parts', () => {
+    const regions = regionsOf(`
+      <div id="timeline">
+        <div class="timeline-item">First comment without parts</div>
+        <div class="timeline-item"><p>Second comment with paragraph</p></div>
+        <div class="timeline-item"><p>Third comment</p><blockquote>Quoted</blockquote></div>
+      </div>`);
+    expect(regions).toHaveLength(1);
+    expect(regions[0]?.target).toEqual({ kind: 'selector', selector: '#timeline' });
+  });
+
+  it('handles optional siblings in repeated cards and keeps non-matching siblings', () => {
+    const regions = regionsOf(`
+      <main>
+        <ul id="repos">
+          <li class="repo-item"><h3 class="name">Alpha</h3><p class="desc">First repository description.</p></li>
+          <li class="repo-item"><h3 class="name">Beta</h3></li>
+          <li class="repo-item"><h3 class="name">Gamma</h3><p class="desc">Third repository description.</p></li>
+          <li class="promo">Featured sponsor note</li>
+        </ul>
+      </main>`);
+    expect(regions.map((region) => region.target)).toEqual([
+      { kind: 'selector', selector: '#repos > li.repo-item > h3.name' },
+      { kind: 'selector', selector: '#repos > li.repo-item > p.desc' },
+      { kind: 'selector', selector: 'li.promo:nth-of-type(4)' },
+    ]);
+    expect(regions[0]?.boxes).toHaveLength(3);
+    expect(regions[1]?.boxes).toHaveLength(2);
+  });
+
+  it('does not split 2-item 1-occurrence lists, variant-class 1-child items, 1-row tables, or code tags', () => {
+    const regions = regionsOf(`
+      <main>
+        <ul id="two"><li><span class="a">Only first</span></li><li><b class="b">Only second</b></li></ul>
+        <ul id="links"><li><a href="/1">One</a></li><li><a class="ext" href="/2">Two</a></li><li><a href="/3">Three</a></li></ul>
+        <table id="bar"><tr><td>Home</td><td>About</td></tr></table>
+        <pre><code><span class="k">const</span> <span class="n">x</span> = 1;</code></pre>
+      </main>`);
+    expect(regions.every((region) => region.tag !== 'span' && region.tag !== 'a' && region.tag !== 'td')).toBe(true);
+  });
+
+  it('consolidates sibling containers that all resolve to skip into one skip region', () => {
+    const regions = regionsOf(`
+      <div class="chrome-stack">
+        <nav><a href="/">Home</a></nav>
+        <aside><a href="/docs">Docs</a></aside>
+      </div>`);
+    expect(regions).toHaveLength(1);
+    expect(regions[0]).toMatchObject({ tag: 'div', action: 'skip' });
+  });
+
+  it('ignores script and style text in densityStats and keeps linkDensity within [0, 1]', () => {
+    const regions = regionsOf(`
+      <main>
+        <script type="application/json">{"huge":"${'payload '.repeat(80)}"}</script>
+        <style>.x { color: red; }</style>
+        <p><a href="/a">Read the documentation</a> carefully.</p>
+      </main>`);
+    expect(regions).toHaveLength(1);
+    expect(regions[0]?.text).not.toContain('payload');
+    expect(regions[0]?.linkDensity).toBeLessThanOrEqual(1);
+  });
+
+  it('surfaces manual skip inside article and manual translate inside nav at level 1', () => {
+    const regions = regionsOf(`
+      <nav><span class="force-me">Force this</span><a href="/">Home</a></nav>
+      <article><p>Article body paragraph one.</p><p class="keep-me">Skip this quote.</p></article>`,
+    [rule('.force-me', 'translate'), rule('.keep-me', 'skip')]);
+    expect(regions.map((region) => [region.tag, region.action, region.level])).toEqual([
+      ['nav', 'skip', 0],
+      ['span', 'translate', 1],
+      ['article', 'translate', 0],
+      ['p', 'skip', 1],
+    ]);
+  });
+
+  it('does not walk into skipped chrome when no forced rule exists inside', () => {
     const regions = regionsOf('<nav><div><a href="/">Home</a></div><div><a href="/docs">Docs</a></div></nav>');
     expect(shape(regions)).toEqual([['nav', 'skip']]);
   });
@@ -327,11 +439,11 @@ describe('collectPreviewRegions', () => {
       <tr><td>acme-cli-linux.tar.gz</td><td>Command line tool for Linux servers</td></tr>
       <tr><td>acme-agent.msi</td><td>Background agent for Windows machines</td></tr>
     </table></main>`, [columnRule('#files', 0, 'skip')]);
-    expect(regions.slice(1).map((region) => region.target)).toEqual([
+    expect(regions.map((region) => region.target)).toEqual([
       { kind: 'column', table: '#files', column: 0 },
       { kind: 'column', table: '#files', column: 1 },
     ]);
-    expect(regions.slice(1).map((region) => region.action)).toEqual(['skip', 'translate']);
+    expect(regions.map((region) => region.action)).toEqual(['skip', 'translate']);
   });
 
   it('disables a column whose text is all skipped', () => {
@@ -341,6 +453,13 @@ describe('collectPreviewRegions', () => {
     </table></main>`);
     const when = regions.find((region) => region.tag === 'td' && region.text.includes('Nov 1'));
     expect(when?.action).toBe('skip');
+  });
+
+  it('unwraps display:contents wrappers when partitionRegions inspects layout', () => {
+    document.body.innerHTML = `<div style="display:contents"><main><p>Readable paragraph inside contents wrapper.</p></main></div>`;
+    const regions = partitionRegions(document, buildRuleIndex(document, []));
+    expect(regions).toHaveLength(1);
+    expect(regions[0]?.tag).toBe('main');
   });
 });
 
@@ -377,9 +496,15 @@ describe('stableSelector', () => {
     expect(document.querySelector(selector)).toBe(target);
   });
 
-  it('prefers an id', () => {
-    document.body.innerHTML = '<main><p id="lead">text</p><p>other</p></main>';
+  it('prefers a stable id and ignores dynamic numeric IDs and build-hash classes', () => {
+    document.body.innerHTML = '<main><p id="lead">text</p><div id="issuecomment-4121443302" class="prc-Stack-Stack-UQ9k6 OverviewTable__rPbUfl breadcrumbsContainer_Z_bl comment-body">body</div></main>';
     expect(stableSelector(document.querySelector('#lead')!)).toBe('#lead');
+    const selector = stableSelector(document.querySelector('.comment-body')!);
+    expect(selector).not.toContain('issuecomment-4121443302');
+    expect(selector).not.toContain('UQ9k6');
+    expect(selector).not.toContain('rPbUfl');
+    expect(selector).not.toContain('Z_bl');
+    expect(selector).toContain('.comment-body');
   });
 });
 
