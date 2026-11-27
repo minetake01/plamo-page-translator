@@ -27,6 +27,7 @@ function texts(html: string, rules: RegionRule[] = []): string[] {
 
 beforeEach(() => {
   document.body.innerHTML = '';
+  document.body.className = '';
   document.head.innerHTML = '';
   document.documentElement.removeAttribute('translate');
 });
@@ -135,6 +136,45 @@ describe('findTranslatableUnits', () => {
     expect(units.length).toBeGreaterThan(1);
     expect(units.every((unit) => unit.text.length <= 900)).toBe(true);
     expect(units.map((unit) => unit.text).join(' ')).toContain('This is a long sentence');
+  });
+
+  it('translates a page whose body carries a navigation-mode class', () => {
+    document.body.className = 'navigation-with-keyboard';
+    document.body.innerHTML = '<main><h1>PhysBones</h1><p>PhysBones add secondary motion to bones.</p></main>';
+    expect(findTranslatableUnits(document).map((unit) => unit.text)).toEqual([
+      'PhysBones',
+      'PhysBones add secondary motion to bones.',
+    ]);
+  });
+
+  it('translates a page wrapper that carries the text despite a sidebar layout class', () => {
+    document.body.innerHTML = `
+      <div class="new-page sidebar">
+        <section><h2>Install</h2><p>Run the installer and restart the game to load the mod.</p></section>
+      </div>
+      <div class="normal-page__sidebar"><p>Tags</p></div>`;
+    const found = findTranslatableUnits(document).map((unit) => unit.text);
+    expect(found).toContain('Install');
+    expect(found).toContain('Run the installer and restart the game to load the mod.');
+    expect(found).not.toContain('Tags');
+  });
+
+  it('keeps skipping a sidebar that is a small part of the page', () => {
+    document.body.innerHTML = `<main><p>${'Readable body text. '.repeat(30)}</p></main>
+      <div class="sidebar"><a href="/">Home</a> <a href="/docs">Documentation</a></div>`;
+    const found = findTranslatableUnits(document).map((unit) => unit.text);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toContain('Readable body text.');
+  });
+
+  it('translates the prose of a button', () => {
+    document.body.innerHTML = `<main>
+      <button type="button"><span>A computer for the heavy work</span><p>Runs code in a private workspace.</p></button>
+    </main>`;
+    expect(findTranslatableUnits(document).map((unit) => unit.text)).toEqual([
+      'A computer for the heavy work',
+      'Runs code in a private workspace.',
+    ]);
   });
 });
 

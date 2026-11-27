@@ -45,7 +45,7 @@ interface SerializeState {
 
 const PROTECTED_TAGS = new Set([
   'script', 'style', 'noscript', 'template', 'code', 'kbd', 'samp', 'var',
-  'img', 'br', 'wbr', 'svg', 'math', 'ruby', 'rt', 'rp', 'input', 'button',
+  'img', 'br', 'wbr', 'svg', 'math', 'ruby', 'rt', 'rp', 'input',
   'select', 'option', 'textarea', 'canvas', 'video', 'audio',
 ]);
 

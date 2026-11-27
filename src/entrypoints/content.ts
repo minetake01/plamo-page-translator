@@ -5,6 +5,7 @@ import {
   effectiveAction,
   findTranslatableUnits,
   isExcludedElement,
+  isStructuralSkip,
   needsDecision,
   pageOptOut,
   pageScope,
@@ -71,7 +72,7 @@ function setStatus(next: Status): void {
   }
 }
 
-/** The language sample ignores translated nodes, so re-runs see the source text. */
+/** The language sample ignores translated nodes and page chrome, so re-runs see the source. */
 function sampleText(): string {
   const scope = pageScope(document);
   const parts: string[] = [];
@@ -82,7 +83,7 @@ function sampleText(): string {
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
-    if (isExcludedElement(node as Element)) return;
+    if (isExcludedElement(node as Element) || isStructuralSkip(node as Element)) return;
     for (const child of Array.from(node.childNodes)) visit(child);
   };
   visit(scope);
@@ -375,6 +376,7 @@ function translateNow(): void {
 function isOwnRecord(record: MutationRecord): boolean {
   // We never rewrite text in place, so a character change is always the page's.
   if (record.type === 'characterData') return false;
+  if (record.type === 'attributes') return ownNodes.has(record.target);
   const nodes = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
   return nodes.length > 0 && nodes.every((node) => ownNodes.has(node));
 }
@@ -393,7 +395,15 @@ function startObserver(): void {
     if (intent === 'original') return;
     if (records.some((record) => !isOwnRecord(record))) schedulePass();
   });
-  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+  // Panels and menus are revealed by attributes (a class, `hidden`, `aria-hidden`), not by
+  // inserted nodes, and a revealed block would otherwise keep its source language.
+  observer.observe(document.body, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'open'],
+  });
 }
 
 function stopObserver(): void {
@@ -687,7 +697,9 @@ window.setInterval(() => {
   if (url === lastUrl) return;
   lastUrl = url;
   // A single-page navigation keeps the document, so the translated units stay restorable.
+  // The next route can be in another language, so the page language is detected again.
   profile = null;
+  pageLang = '';
   failedUnits = 0;
   if (intent === 'original') return;
   void start(false);

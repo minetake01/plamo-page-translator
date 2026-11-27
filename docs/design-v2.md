@@ -253,10 +253,10 @@ inline run
 | 種類 | 例 | テンプレート | 再構築 |
 |---|---|---|---|
 | translatable inline | `a`, `strong`, `em`, `b`, `i`, `u`, `s`, `mark`, `small`, `sub`, `sup`, `abbr`, `cite`, `q`, `time`, `span` | `【n】…【/n】` | 要素を再利用し、中身を訳文で再構築 |
-| protected inline | `code`, `kbd`, `samp`, `var`, `img`, `br`, `wbr`, `svg`, `math`, `ruby`, `rt`, `rp`, `input`, `button`（UI 扱い） | `【n】`（閉じなし） | 要素をそのまま移動。中身は変更しない |
+| protected inline | `code`, `kbd`, `samp`, `var`, `img`, `br`, `wbr`, `svg`, `math`, `ruby`, `rt`, `rp`, `input` | `【n】`（閉じなし） | 要素をそのまま移動。中身は変更しない |
 | テキスト | — | そのまま | 新しいテキストノードを作る |
 
-- `button` は領域判定が `labels_only` のときだけ、テキストノードを直接翻訳する（スロットにしない）。
+- `button` はブロック境界として扱い、中のテキスト（ラベル・説明）を翻訳する。ボタンの状態・ハンドラは変えない。
 - `code` の中身は翻訳しない。文中の `<code>npm install</code>` は保護スロットとして残す。
 - `br` は保護スロット。モデルが移動しても、その位置に `<br>` を置く。
 - `img` の `alt` は別パスで翻訳する（領域が translate のとき）。
@@ -590,12 +590,13 @@ context =
 **`lang` はヒントにだけ使い、判定はテキストから行う。**
 
 1. ページ全体:
-   - 本文サンプル（`main`/`article` を優先、最大 2000 文字）を取る。
+   - 本文サンプル（`main`/`article` を優先、ナビ・ヘッダー等の chrome を除く、最大 2000 文字）を取る。
    - `browser.i18n.detectLanguage`（CLD3）で検出する。API の可用性を考え、実行は background で行う。
    - ページ言語は「ページが翻訳先の言語か」の表示と、文字種で判定できないブロックの
      フォールバックに使う。ページ言語がターゲットでも、ページ全体を止めない。
-   - ターゲットが日本語の場合、サンプルにひらがな/カタカナが一定数（目安 3%）含まれていれば、
-     CLD3 の結果より優先して「日本語」と判定する。技術用語の多い英語ページを誤判定しないため。
+   - CLD3 が漢字圏の言語（`zh`）または不明を返した場合に限り、サンプルにひらがな/カタカナが
+     一定数（目安 3%）含まれていれば「日本語」と判定する。英語と判定されたページは上書きしない
+     （かなはヘッダーや引用にも現れ、上書きすると英語の短いブロックが訳されなくなる）。
    - `lang` と検出結果が食い違う場合は、検出結果を優先する。
    - 検出が不確実、または `lang` と食い違う場合は Gemini Decision 1 に聞く（§4.3）。
 2. ブロック単位:
@@ -778,6 +779,10 @@ type ProviderConfig = {
   - どれにも当てはまらない: 0.4（`descend` か Gemini へ）
 - **skip 判定の安全弁**: `skip` 候補でも `textLength > 500 && linkDensity < 0.3` なら
   `descend` にして子を見る。ヘッダー/サイドバーに見えるが本文が入っているケースを救う。
+- **chrome クラスの安全弁**: `sidebar` などの chrome 名を持つ要素でも、ページの可視テキストの
+  40% 以上を抱えるなら chrome とみなさない。ページラッパー（`new-page sidebar`）や
+  `<body class="navigation-with-keyboard">` がページ全体を止めるのを防ぐ。`html`/`body` 自体は
+  chrome にしない。
 - `header` でも `h1` を含み、段落が 200 文字以上あれば `descend`（記事ヘッダーの見出し・リード）。
 
 ### 5.2 リージョンアクション
@@ -1777,11 +1782,13 @@ async function translateUnit(run) {
 ### 11.5 監視
 
 - `MutationObserver`:
-  - `childList`, `subtree`, `characterData`, `attributes`（`style`/`class`/`hidden`/`lang`）。
+  - `childList`, `subtree`, `characterData`, `attributes`（`class`/`style`/`hidden`/`aria-hidden`/`open`）。
+    自分が付ける `lang`/`dir` は除外する。
+  - 非表示だったパネル・メニューは属性の変化で現れるため、子ノードの挿入だけでは拾えない。
   - 自分が挿入したノード（`data-plamo-own`）は無視。
   - **再構築中は `disconnect()` し、完了後に `observe()` に戻す。**
     インライン要素は再利用するため `data-plamo-own` を付けられず、移動が mutation として見えるため。
-  - 150〜300ms デバウンス。
+  - 600ms デバウンス。
 - `IntersectionObserver`:
   - 可視領域 + 600px を優先。
 - Shadow DOM:

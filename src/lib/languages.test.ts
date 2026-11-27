@@ -30,6 +30,16 @@ describe('refinePageLanguage', () => {
   it('does not turn an English page into Japanese for a single katakana word', () => {
     expect(refinePageLanguage('en', `${'The guide explains regional failover. '.repeat(20)}ラーメン`)).toBe('en');
   });
+
+  it('keeps an English detection when the sample carries kana from the page chrome', () => {
+    expect(
+      refinePageLanguage('en', 'Install the tool and restart the game. ホーム ニュース プロフィール ログアウト'),
+    ).toBe('en');
+  });
+
+  it('turns an undetectable Japanese sample into Japanese', () => {
+    expect(refinePageLanguage(undefined, '会議は来週の月曜日に変更されました。')).toBe('ja');
+  });
 });
 
 describe('isProbablyTarget', () => {

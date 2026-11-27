@@ -7,12 +7,12 @@ import type { Box, RegionAction, RegionInfo, RegionRule, RegionTarget } from './
 const PROTECTED_TAGS = new Set([
   'script', 'style', 'noscript', 'template', 'head', 'meta', 'link', 'title',
   'textarea', 'select', 'option', 'optgroup', 'canvas', 'svg', 'math', 'iframe',
-  'object', 'embed', 'video', 'audio', 'input', 'button',
+  'object', 'embed', 'video', 'audio', 'input',
   'code', 'pre', 'kbd', 'samp', 'var', 'ruby', 'rt', 'rp',
 ]);
 
 const BLOCK_TAGS = new Set([
-  'address', 'article', 'aside', 'blockquote', 'body', 'caption', 'dd', 'div',
+  'address', 'article', 'aside', 'blockquote', 'body', 'button', 'caption', 'dd', 'div',
   'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2',
   'h3', 'h4', 'h5', 'h6', 'header', 'hr', 'li', 'main', 'nav', 'ol', 'p', 'pre',
   'section', 'table', 'tbody', 'td', 'tfoot', 'th', 'thead', 'tr', 'ul',
@@ -96,13 +96,61 @@ function classTokens(element: Element): string[] {
   return Array.from(tokens);
 }
 
-function isStructuralSkip(element: Element): boolean {
+const readableLengths = new WeakMap<Element, { generation: number; length: number }>();
+/** Scan passes reuse the measured lengths; the DOM changes between passes. */
+let readableGeneration = 0;
+
+function resetReadableLengths(): void {
+  readableGeneration += 1;
+}
+
+/** Visible text length, used to tell a chrome region from the page that carries the article. */
+function readableTextLength(element: Element): number {
+  const cached = readableLengths.get(element);
+  if (cached && cached.generation === readableGeneration) return cached.length;
+  let total = 0;
+  const visit = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      total += (node as Text).data.replace(/\s+/g, ' ').trim().length;
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const child = node as Element;
+    if (PROTECTED_TAGS.has(child.localName) || child.hasAttribute('hidden')) return;
+    const style = getComputedStyleSafe(child);
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) return;
+    for (const grandchild of Array.from(child.childNodes)) visit(grandchild);
+  };
+  for (const child of Array.from(element.childNodes)) visit(child);
+  readableLengths.set(element, { generation: readableGeneration, length: total });
+  return total;
+}
+
+/**
+ * Class names mark chrome, but a layout modifier such as `new-page sidebar` also sits on the
+ * wrapper that carries the article, and `<body class="navigation-with-keyboard">` is an
+ * accessibility mode. Chrome is a minority of the readable text; a region holding most of it
+ * is the page, not a sidebar.
+ */
+const CHROME_TEXT_SHARE_MAX = 0.4;
+
+function isChromeClass(element: Element): boolean {
+  if (!classTokens(element).some((token) => UI_TOKENS.has(token))) return false;
+  const document = element.ownerDocument;
+  if (element === document.body || element === document.documentElement) return false;
+  const body = document.body;
+  if (!body) return false;
+  const share = readableTextLength(element) / Math.max(1, readableTextLength(body));
+  return share < CHROME_TEXT_SHARE_MAX;
+}
+
+export function isStructuralSkip(element: Element): boolean {
   if (element.localName === 'header' || element.localName === 'footer') {
     return !element.closest('article, main, [role="main"]');
   }
   if (element.matches(STRUCTURAL_SKIP_SELECTOR)) return true;
   if (element.hasAttribute('hidden')) return true;
-  return classTokens(element).some((token) => UI_TOKENS.has(token));
+  return isChromeClass(element);
 }
 
 function isStructuralTranslate(element: Element): boolean {
@@ -367,6 +415,7 @@ export function findTranslatableUnits(
 ): TextUnit[] {
   const units: TextUnit[] = [];
   if (!document.body) return units;
+  resetReadableLengths();
   const isOwn = options.isOwn ?? (() => false);
   visit(document.body, buildRuleIndex(document, rules), units, isOwn);
   return units;
@@ -698,6 +747,7 @@ function majorityAction(elements: Element[], index: RuleIndex): RegionAction {
 export function collectRegions(document: Document, index: RuleIndex, limit = 30): RegionInfo[] {
   const regions: RegionInfo[] = [];
   if (!document.body) return regions;
+  resetReadableLengths();
   const push = (
     elements: Element[],
     target: RegionTarget,

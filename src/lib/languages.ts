@@ -141,15 +141,19 @@ export function detectScriptLanguage(text: string): string | undefined {
 
 /**
  * The page language is only a hint for blocks that the script cannot identify.
- * Kana is decisive: a page with a meaningful amount of kana is Japanese even when
- * the detector (or the lang attribute) says Chinese.
+ * Kana resolves a Han-script guess: CLD3 reads a Japanese page as Chinese. A Latin detection
+ * is not overridden, because kana on such a page comes from its chrome or a quotation, and
+ * calling the page Japanese would leave its short English blocks untranslated.
  */
+const HAN_KANA_OVERRIDE = new Set(['zh-hans', 'zh-hant']);
+
 export function refinePageLanguage(detected: string | undefined, sample: string): string {
   const normalized = normalizeLanguage(detected) ?? '';
   const counts = countScripts(sample);
   if (counts.letters === 0) return normalized;
   const kanaRatio = counts.kana / counts.letters;
-  if (counts.kana >= PAGE_KANA_MIN && kanaRatio >= PAGE_KANA_RATIO) return 'ja';
+  const hanOrUnknown = normalized === '' || HAN_KANA_OVERRIDE.has(normalized);
+  if (hanOrUnknown && counts.kana >= PAGE_KANA_MIN && kanaRatio >= PAGE_KANA_RATIO) return 'ja';
   if (normalized) return normalized;
   return detectScriptLanguage(sample) ?? '';
 }

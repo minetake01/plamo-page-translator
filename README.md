@@ -19,6 +19,9 @@ Firefox（Zen）/ Chrome 拡張。MVP 実装。
 - `translate=no` / `.notranslate` / `<meta name="google" content="notranslate">` を尊重。
 - 日本語ページ（`lang=en` でも）をスキップ。
 - 日本語サイト内の英語ブロックなど、混在ページの他言語ブロックだけを自動翻訳。
+- 非表示のパネルも、開いた時点で翻訳（class/style/hidden/aria-hidden の変化を監視）。
+- `sidebar` などの chrome 名が付いたラッパーでも、ページ本文を抱えていれば翻訳。
+- ボタン内のラベル・説明文も翻訳。
 - 構造プロファイルを保存し、同じ構造のページでは Gemini を呼ばない。
 - Gemini Decision 1 で言語判定・領域判定（任意。生成 LLM は使わない）。
 - 手動ピッカーで「翻訳する/しない」を指定。
@@ -100,6 +103,7 @@ plamo-page-translator/
 
 - ラテン文字の言語同士（英語と独語など）は、ブロック単位では区別しない
   （例: 英語ページ内の独語ブロックは翻訳されない）。
+- 回転する見出し語やカルーセルなど、ページ JS が後から入れ替える語は訳されないことがある。
 - Shadow DOM 内のテキストは翻訳しない（Reddit の投稿タイトルなど）。
 - 原文を置換するため、サイト JS が `textContent` を読む場合は訳文が見える。
 - 動的コンテンツは MutationObserver で再走査するが、再翻訳の競合は完全ではない。
