@@ -463,10 +463,12 @@ async function applyManualAction(target: RegionTarget, action: 'translate' | 'sk
 
 /**
  * One page-level editor for both seeing and changing the regions. Every region is outlined
- * (solid rose = translated, dashed slate = left alone); hovering labels the element under
- * the pointer, and clicking it offers that element, the region around it, the same part of
- * every item, or a table column, followed by translate/skip. The outlines follow scrolling
- * and reflow, and the editor stays open so several decisions can be made in a row.
+ * (solid rose = translated, dashed slate = left alone); hovering the page labels the element
+ * under the pointer, and clicking it offers that element, the region around it, the same part
+ * of every item, or a table column, followed by translate/skip. The highlight belongs to the
+ * page, so it goes away when the pointer reaches the bar or leaves the document. The outlines
+ * follow scrolling and reflow, and the editor stays open so several decisions can be made in
+ * a row.
  */
 function startRegionEditor(): void {
   if (regionEditor) {
@@ -503,7 +505,8 @@ function startRegionEditor(): void {
       .legend i{display:inline-block;width:11px;height:11px;border-radius:2px}
       .legend i.on{border:2px solid #e11d48;background:rgba(225,29,72,.3)}
       .legend i.off{border:2px dashed #94a3b8;background:rgba(148,163,184,.25)}
-      .count,.hint{color:#94a3b8;white-space:nowrap}
+      .message{color:#fca5a5;overflow-wrap:anywhere;max-width:min(70vw,520px)}
+      .message:empty{display:none}
       .bar button{border:0;border-radius:6px;padding:6px 10px;font:600 12px "Segoe UI",system-ui,sans-serif;cursor:pointer;background:#374151;color:#e5e7eb}
       .bar button:hover{background:#4b5563}
       .bar button.close{background:#f9fafb;color:#111827}
@@ -522,12 +525,10 @@ function startRegionEditor(): void {
       </div>
     </div>
     <div class="bar">
-      <span class="title">領域プレビュー</span>
+      <span class="title">領域を編集</span>
       <span class="legend"><i class="on"></i>翻訳する</span>
       <span class="legend"><i class="off"></i>翻訳しない</span>
-      <span class="count"></span>
-      <span class="hint">要素をクリックで選択 ・ Esc で終了</span>
-      <button data-action="refresh" type="button">更新</button>
+      <span class="message"></span>
       <button data-action="close" class="close" type="button">閉じる</button>
     </div>`;
   document.documentElement.append(host);
@@ -539,7 +540,7 @@ function startRegionEditor(): void {
   const scopeButtons = shadow.querySelector<HTMLElement>('#scope-buttons')!;
   const actionButtons = Array.from(select.querySelectorAll<HTMLButtonElement>('button[data-action]'));
   const bar = shadow.querySelector<HTMLElement>('.bar')!;
-  const count = shadow.querySelector<HTMLElement>('.count')!;
+  const message = shadow.querySelector<HTMLElement>('.message')!;
   interface PlacedBox { element: Element; box: HTMLElement; clips: Element[] }
   interface EditorScope { id: string; label: string; target: RegionTarget }
   let regions: RegionInfo[] = [];
@@ -657,8 +658,6 @@ function startRegionEditor(): void {
   const renderBoxes = (): void => {
     layer.replaceChildren();
     placed = [];
-    count.style.color = '';
-    count.title = '';
     for (const region of regions) {
       const enabled = region.action !== 'skip';
       let elements: Element[];
@@ -676,14 +675,13 @@ function startRegionEditor(): void {
         layer.append(box);
       }
     }
-    const enabled = regions.filter((region) => region.action !== 'skip').length;
-    count.textContent = `${enabled} / ${regions.length} 領域を翻訳`;
     place();
   };
 
   const refresh = (): void => {
     index = buildRuleIndex(document, profile?.regions ?? []);
     regions = collectPreviewRegions(document, index);
+    message.textContent = '';
     renderBoxes();
     showScope(chosen);
   };
@@ -715,6 +713,13 @@ function startRegionEditor(): void {
     const enabled = effectiveAction(element, index) !== 'skip';
     tag.textContent = `${element.localName}${element.id ? `#${element.id}` : ''} — ${actionLabel(enabled)} — ${stableSelector(element)}`;
     placeOutline();
+  };
+
+  /** The pointer is off the page or over the editor's own bar, so nothing is hovered. */
+  const clearHover = (): void => {
+    current = null;
+    outline.style.display = 'none';
+    tag.style.display = 'none';
   };
 
   const hideSelect = (): void => {
@@ -778,11 +783,7 @@ function startRegionEditor(): void {
       hideSelect();
       refresh();
     }
-    if (failure !== undefined) {
-      count.textContent = '切り替えに失敗しました';
-      count.title = failure;
-      count.style.color = '#fca5a5';
-    }
+    if (failure !== undefined) message.textContent = failure;
   };
 
   const close = (): void => {
@@ -790,6 +791,7 @@ function startRegionEditor(): void {
     if (placeFrame !== 0) window.cancelAnimationFrame(placeFrame);
     window.removeEventListener('resize', onResize);
     document.removeEventListener('mousemove', onMove, true);
+    document.removeEventListener('mouseout', onLeave, true);
     document.removeEventListener('click', onClick, true);
     document.removeEventListener('scroll', schedulePlace, true);
     document.removeEventListener('keydown', onKey, true);
@@ -801,10 +803,19 @@ function startRegionEditor(): void {
     refresh();
   };
   const onMove = (event: MouseEvent): void => {
-    if (chosen) return;
     const element = document.elementFromPoint(event.clientX, event.clientY);
-    if (!element || element === host || element.getRootNode() === shadow) return;
+    // The bar floats over the page; the element beneath it is not what the pointer is on.
+    if (!element || element === host || element.getRootNode() === shadow) {
+      clearHover();
+      return;
+    }
+    // A pick in progress keeps the frame it was opened with.
+    if (chosen) return;
     showHover(element);
+  };
+  const onLeave = (event: MouseEvent): void => {
+    // A missing relatedTarget means the pointer left the document, not just an element.
+    if (!event.relatedTarget) clearHover();
   };
   const onClick = (event: MouseEvent): void => {
     if (event.composedPath().includes(host)) return;
@@ -847,10 +858,10 @@ function startRegionEditor(): void {
     if (!button) return;
     event.stopPropagation();
     if (button.dataset.action === 'close') close();
-    else refresh();
   });
   window.addEventListener('resize', onResize);
   document.addEventListener('mousemove', onMove, true);
+  document.addEventListener('mouseout', onLeave, true);
   document.addEventListener('click', onClick, true);
   // Capture catches the document and every nested scroll container the boxes sit in.
   document.addEventListener('scroll', schedulePlace, true);

@@ -278,7 +278,6 @@ try {
     const root = document.querySelector('[data-plamo-own="true"]')?.shadowRoot;
     return {
       open: Boolean(root),
-      count: root?.querySelector('.count')?.textContent ?? '',
       boxes: Array.from(root?.querySelectorAll('.box') ?? []).map((box) => ({
         region: box.dataset.region ?? '',
         className: box.className,
@@ -309,7 +308,6 @@ try {
   const titleBox = await boxFor('#posts h3');
   check('editor: outlines are open', before.open, true);
   check('editor: enabled and disabled regions are marked', before.boxes.some((box) => box.className.includes('enabled')) && before.boxes.some((box) => box.className.includes('disabled')), true);
-  check('editor: counts the enabled regions', /^\d+ \/ \d+ 領域を翻訳$/.test(before.count), true);
   check('editor: the skipped column is disabled', descriptionBox?.className.includes('disabled'), true);
   check('editor: the title part is enabled', titleBox?.className.includes('enabled'), true);
 
@@ -324,10 +322,8 @@ try {
   check('editor: enabling a region translates it', await page.evaluate(
     () => Array.from(document.querySelectorAll('#files tbody tr')).every((row) => /[\u3040-\u30ff]/.test(row.cells[1].textContent)),
   ), true);
-  const afterEnable = await overlay();
   const enabledBox = await boxFor('#files tbody tr:first-child td:nth-child(2)');
   check('editor: the outline follows the new state', enabledBox?.region === descriptionBox?.region && enabledBox?.className.includes('enabled'), true);
-  check('editor: the count follows', afterEnable.count !== before.count, true);
 
   await page.locator('#posts h3').first().click();
   await page.locator('button[data-scope="repeated"]').click();
