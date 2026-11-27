@@ -53,6 +53,7 @@ async function handle(message: Message, sender: { tab?: { windowId?: number } })
           settings.geminiScreenshot ? message.image : undefined,
           message.page,
           message.regions,
+          { targetLang: message.targetLang, pageLang: message.pageLang },
         );
         return ok(Object.fromEntries(result));
       }

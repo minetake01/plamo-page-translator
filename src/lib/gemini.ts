@@ -1,4 +1,4 @@
-import { LANGUAGES } from './languages';
+import { LANGUAGES, languageLabel } from './languages';
 import type { RegionAction, RegionInfo, Settings } from './types';
 
 export interface GeminiRegionResult {
@@ -79,13 +79,18 @@ export async function geminiDetectLanguage(
 export async function geminiClassifyRegions(
   settings: Settings,
   imageDataUrl: string | undefined,
-  page: { title: string; url: string },
+  page: { title: string; url: string; lang?: string },
   regions: RegionInfo[],
+  context: { targetLang?: string; pageLang?: string } = {},
 ): Promise<Map<string, GeminiRegionResult>> {
   if (regions.length === 0) return new Map();
+  const target = context.targetLang ? languageLabel(context.targetLang) : 'the target language';
+  const pageLang = context.pageLang ?? page.lang ?? '';
   const lines = [
     `Page: ${page.title || '(untitled)'}`,
     `URL: ${page.url}`,
+    `Reader language (translate into): ${target}`,
+    pageLang ? `Detected page language: ${languageLabel(pageLang)}` : 'Detected page language: unknown',
     'Regions (page coordinates):',
     ...regions.map((region) => {
       const [x, y, width, height] = region.box;
@@ -107,7 +112,7 @@ export async function geminiClassifyRegions(
     const label = region.id.toUpperCase();
     questions[region.id] = {
       type: 'choice',
-      instructions: `Region ${label} is <${region.tag}>${region.role ? ` with role ${region.role}` : ''}. It contains: ${region.text.slice(0, 100)}. Should its text be translated for a reader of the target language?`,
+      instructions: `Region ${label} is <${region.tag}>${region.role ? ` with role ${region.role}` : ''}. It contains: ${region.text.slice(0, 100)}. Should its text be translated for a reader of ${target}?`,
       criteria: ACTION_CRITERIA,
     };
   }

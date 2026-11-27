@@ -53,7 +53,8 @@ async function save(): Promise<void> {
 async function refreshStatus(): Promise<void> {
   if (tabId === undefined) return;
   try {
-    const next = await browser.tabs.sendMessage(tabId, { type: 'ui:status' }) as Status;
+    // Commands are broadcast to every same-origin frame, but the badge shows the page.
+    const next = await browser.tabs.sendMessage(tabId, { type: 'ui:status' }, { frameId: 0 }) as Status;
     renderStatus(next);
   } catch {
     renderStatus({ state: 'idle', translated: 0, total: 0, message: 'このページでは利用できません' });

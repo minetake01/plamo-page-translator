@@ -87,12 +87,22 @@ export function viewportClass(): 'narrow' | 'wide' {
   return window.innerWidth < 900 ? 'narrow' : 'wide';
 }
 
-export function bestProfile(
-  profiles: SiteProfile[],
-  query: { origin: string; hash: string; features: number[]; viewport: 'narrow' | 'wide' },
-): SiteProfile | undefined {
+export interface ProfileQuery {
+  origin: string;
+  path: string;
+  hash: string;
+  features: number[];
+  viewport: 'narrow' | 'wide';
+}
+
+export function bestProfile(profiles: SiteProfile[], query: ProfileQuery): SiteProfile | undefined {
+  // A profile learned on one kind of page (a list, a search result) must not be applied
+  // to another kind on the same origin.
   const candidates = profiles.filter(
-    (profile) => profile.origin === query.origin && profile.viewportClass === query.viewport,
+    (profile) =>
+      profile.origin === query.origin &&
+      profile.viewportClass === query.viewport &&
+      profile.pathPattern === query.path,
   );
   const exact = candidates.find((profile) => profile.skeletonHash === query.hash);
   if (exact) return exact;

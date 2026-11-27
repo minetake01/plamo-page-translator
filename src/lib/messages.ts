@@ -12,13 +12,20 @@ export type Message =
   | { type: 'translate'; request: TranslationRequest }
   | { type: 'lang:detect'; text: string }
   | { type: 'gemini:detect'; text: string }
-  | { type: 'gemini:classify'; image?: string; page: { title: string; url: string }; regions: RegionInfo[] }
+  | {
+      type: 'gemini:classify';
+      image?: string;
+      page: { title: string; url: string; lang?: string };
+      regions: RegionInfo[];
+      pageLang?: string;
+      targetLang?: string;
+    }
   | { type: 'gemini:test' }
   | { type: 'capture:visible' }
   | { type: 'probe' }
   | {
       type: 'profile:match';
-      query: { origin: string; hash: string; features: number[]; viewport: 'narrow' | 'wide' };
+      query: { origin: string; path: string; hash: string; features: number[]; viewport: 'narrow' | 'wide' };
     }
   | {
       type: 'profile:save';
