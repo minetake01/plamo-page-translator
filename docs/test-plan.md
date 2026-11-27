@@ -30,7 +30,7 @@
 |---|---|
 | インライン保持 | `a` / `strong` / `em` / `code` / `img` / `br` が翻訳後も残る。href が変わらない |
 | 訳文のみ | 原文が消え、訳文が入る。OFF で完全復元 |
-| 言語判定 | 日本語ページが翻訳されない。`lang=en` の日本語ページも翻訳されない |
+| 言語判定 | `html lang` が翻訳先のページは翻訳されない。「翻訳する」で外国語ブロックだけが訳される。`lang=en` の日本語ページも翻訳されない |
 | 領域判定 | タブ、メニュー、ファイル名、コード、メタデータが翻訳されない |
 | 取りこぼし | 本文、見出し、キャプション、引用が翻訳される |
 | 文脈 | 孤立語がページ文脈に合う。文脈なしの短文は原文のまま |
@@ -78,8 +78,8 @@
 | `aws-docs` | タブあり | AWS のドキュメントページ | 本文は翻訳、タブ/目次/コードは skip |
 | `local-inline` | ローカル fixture | `fixtures/inline.html` | リンク/強調/コード/画像/br が壊れない |
 | `local-markdown` | ローカル fixture | `fixtures/markdown.html` | Markdown 化、URL プレースホルダ、`*`/`[` のリテラル、span フォールバック |
-| `local-lang-mismatch` | ローカル fixture | `fixtures/lang-mismatch.html` | `lang=en` でも日本語本文は翻訳しない |
-| `local-mixed` | ローカル fixture | `fixtures/mixed.html` | 日本語ページ内の英語ブロックだけを翻訳し、日本語は原文のまま |
+| `local-lang-mismatch` | ローカル fixture | `fixtures/japanese-lang-mismatch.html` | `lang=en` でも日本語本文は翻訳しない |
+| `local-mixed` | ローカル fixture | `fixtures/mixed.html` | `html lang=ja` なので既定では訳さない。「翻訳する」で英語ブロックだけを訳し、日本語は原文のまま |
 | `local-wrapped` | ローカル fixture | `fixtures/wrapped.html` | 改行を含む段落、ブロック子の隣のテキスト、入れ子リスト、長文、`【1】` を翻訳する |
 | `local-chrome` | ローカル fixture | `fixtures/chrome.html` | タブ、日時、ファイル名、ページ内ナビを翻訳しない |
 | `local-kanji-only` | ローカル fixture | `fixtures/kanji-only.html` | 英字ページの漢字だけのブロックを翻訳しない |
@@ -246,6 +246,7 @@ content script はテスト時に次を公開する（本番では無効）。
 | インライン保持 | `data-e2e-id` の要素が after に存在し、`href` が同じ | 100% |
 | 復元 | OFF 後の `textContent` が before と一致 | 完全一致 |
 | 日本語ページ | `data-plamo-stats.translated === 0` | 0 |
+| 宣言された言語 | 自動では `already-target`。手動の「翻訳する」後は外国語ブロックだけが訳される | 期待どおり |
 | タブ/ファイル名 | before/after のテキストが同じ | 対象要素すべて |
 | 翻訳カバレッジ | `translated / (translated + skipped)` | 本文領域で 90% 以上 |
 | オーバーフロー | `scrollWidth > clientWidth + 2` の増加 | 0 |
@@ -361,7 +362,7 @@ npx web-ext run --source-dir .output/firefox-mv3 --firefox="C:\Program Files\Zen
 
 - 自動翻訳が動く
 - サイトルール「常に翻訳」「翻訳しない」が効く
-- 日本語ページが翻訳されない
+- 日本語ページが翻訳されず、「翻訳する」で外国語ブロックだけが訳される
 - タブ/ファイル名が翻訳されない
 - インライン要素が壊れない
 - OFF で復元

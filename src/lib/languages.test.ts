@@ -5,6 +5,7 @@ import {
   isProbablyTarget,
   normalizeLanguage,
   refinePageLanguage,
+  sameLanguage,
 } from './languages';
 
 describe('normalizeLanguage', () => {
@@ -14,6 +15,20 @@ describe('normalizeLanguage', () => {
     expect(normalizeLanguage('zh-CN')).toBe('zh-hans');
     expect(normalizeLanguage('zh-TW')).toBe('zh-hant');
     expect(normalizeLanguage('xx')).toBeUndefined();
+  });
+});
+
+describe('sameLanguage', () => {
+  it('matches the same language across tag forms', () => {
+    expect(sameLanguage('ja-JP', 'ja')).toBe(true);
+    expect(sameLanguage('zh-TW', 'zh-hant')).toBe(true);
+    expect(sameLanguage('en', 'ja')).toBe(false);
+  });
+
+  it('does not treat a missing or unknown declaration as any language', () => {
+    expect(sameLanguage('', 'ja')).toBe(false);
+    expect(sameLanguage(undefined, 'ja')).toBe(false);
+    expect(sameLanguage('xx', 'ja')).toBe(false);
   });
 });
 

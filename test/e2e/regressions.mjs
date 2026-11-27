@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
  * - kanji-only blocks on a Latin page are left alone
  * - content rendered after load is translated
  * - "restore" sticks across DOM churn, hash changes and history.pushState
+ * - a page that declares the target language stays in the source until translation is asked for
  * - a manual skip rule wins inside a translate region
  * - a table column and the same part of every list item are judged as their own regions
  * - the region editor outlines every region and applies a pick to a column / repeated part
@@ -24,7 +25,7 @@ const fixtures = join(root, 'test', 'fixtures');
 const profileDir = join(root, '.output', 'regressions-profile');
 const plamoEndpoint = process.env.PLAMO_ENDPOINT ?? 'http://127.0.0.1:45871/v1';
 
-const pages = ['wrapped.html', 'chrome.html', 'kanji-only.html', 'dynamic.html', 'article.html', 'ticker.html', 'repeated.html'];
+const pages = ['wrapped.html', 'chrome.html', 'kanji-only.html', 'dynamic.html', 'article.html', 'ticker.html', 'repeated.html', 'mixed.html'];
 const artifacts = join(root, 'artifacts', 'e2e');
 await mkdir(artifacts, { recursive: true });
 /** The last region request, so the test can see what the judgement model was asked. */
@@ -113,9 +114,9 @@ try {
   const text = (selector) => page.evaluate((s) => document.querySelector(s)?.textContent?.replace(/\s+/g, ' ').trim() ?? '', selector);
   const waitState = (wanted, timeout = 90_000) =>
     page.waitForFunction((value) => document.documentElement.dataset.plamoState === value, wanted, { timeout });
-  const load = async (name) => {
+  const load = async (name, expected = 'done') => {
     await page.goto(`${base}/${name}`, { waitUntil: 'domcontentloaded' });
-    await waitState('done');
+    await waitState(expected);
     await page.waitForTimeout(1_500);
   };
 
@@ -185,7 +186,41 @@ try {
   await waitState('done');
   check('ticker: translate after restore', await text('h1'), '打ち上げの実況中継');
 
-  // 7. Manual skip rule wins inside a translate region.
+  // 7. A page that declares the target language stays in the source until translation is asked for.
+  await load('mixed.html', 'already-target');
+  const mixed = {
+    japaneseHeading: '海外の掲示板から',
+    englishHeading: 'How regional failover works',
+    englishParagraph: 'When a primary region becomes unavailable, the control plane promotes a standby region and updates the global DNS record.',
+    japaneseComment: 'これは日本語のコメントです。翻訳しないでください。',
+  };
+  check('declared target: English quote left in the source', await text('article h2'), mixed.englishHeading);
+  check('declared target: English paragraph left in the source', await text('article p'), mixed.englishParagraph);
+  await toTab({ type: 'ui:translate' });
+  await waitState('done');
+  await page.waitForTimeout(1_500);
+  checkNot('declared target: manual translate translates the quote', await text('article h2'), mixed.englishHeading);
+  checkNot('declared target: manual translate translates the paragraph', await text('article p'), mixed.englishParagraph);
+  check('declared target: manual translate keeps the Japanese heading', await text('main > h1'), mixed.japaneseHeading);
+  check('declared target: manual translate keeps the Japanese comment', await text('section p:last-of-type'), mixed.japaneseComment);
+  await toTab({ type: 'ui:restore' });
+  await page.waitForTimeout(800);
+  check('declared target: restore returns the quote', await text('article h2'), mixed.englishHeading);
+  check('declared target: restore returns the paragraph', await text('article p'), mixed.englishParagraph);
+
+  // The site policy "always" is an explicit request, so it does not wait for the popup.
+  const setSitePolicies = (policies) => worker.evaluate(async (next) => {
+    const key = 'plamo-settings';
+    const current = await chrome.storage.local.get(key);
+    await chrome.storage.local.set({ [key]: { ...current[key], sitePolicies: next } });
+  }, policies);
+  await setSitePolicies({ [base]: 'always' });
+  await load('mixed.html');
+  check('declared target: "always" translates without asking', /[\u3040-\u30ff]/.test(await text('article h2')), true);
+  check('declared target: "always" keeps the Japanese heading', await text('main > h1'), mixed.japaneseHeading);
+  await setSitePolicies({});
+
+  // 8. Manual skip rule wins inside a translate region.
   await load('wrapped.html');
   await worker.evaluate(async () => {
     const key = 'plamo-profiles';
@@ -198,7 +233,7 @@ try {
   check('picker: skip rule keeps the source', await text('#wrapped'), sources.wrapped);
   checkNot('picker: neighbours still translated', await text('#inner'), sources.inner);
 
-  // 8. Repeated structures are split into a region per column / per shared part.
+  // 9. Repeated structures are split into a region per column / per shared part.
   await worker.evaluate(async (endpoint) => {
     const key = 'plamo-settings';
     const current = await chrome.storage.local.get(key);
@@ -215,7 +250,7 @@ try {
   check('repeated: stamps kept', await page.evaluate(() => Array.from(document.querySelectorAll('.stamp')).map((e) => e.textContent.trim())), ['build 2026.11.3', 'build 2026.11.2', 'build 2026.11.1']);
   check('repeated: titles translated', await page.evaluate(() => Array.from(document.querySelectorAll('#posts h3')).every((e) => /[\u3040-\u30ff\u4e00-\u9fff]/.test(e.textContent))), true);
 
-  // 9. The editor can widen a pick to its table column.
+  // 10. The editor can widen a pick to its table column.
   await toTab({ type: 'ui:restore' });
   await page.waitForTimeout(500);
   await toTab({ type: 'ui:preview' });
@@ -234,7 +269,7 @@ try {
   await page.keyboard.press('Escape');
   await page.waitForTimeout(300);
 
-  // 10. The editor outlines every region and can flip a region or a picked part.
+  // 11. The editor outlines every region and can flip a region or a picked part.
   await toTab({ type: 'ui:restore' });
   await page.waitForTimeout(500);
   await toTab({ type: 'ui:preview' });

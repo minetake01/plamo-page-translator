@@ -70,6 +70,12 @@ export function normalizeLanguage(tag: string | undefined | null): string | unde
   return SUPPORTED.has(primary) ? primary : undefined;
 }
 
+/** Two tags name the same language once both are normalized to a PLaMo code. */
+export function sameLanguage(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = normalizeLanguage(a);
+  return left !== undefined && left === normalizeLanguage(b);
+}
+
 export function languageLabel(code: string): string {
   return LANGUAGES.find((language) => language.code === code)?.label ?? code;
 }

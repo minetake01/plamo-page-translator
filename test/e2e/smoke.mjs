@@ -173,6 +173,30 @@ try {
   await page.screenshot({ path: join(artifacts, 'japanese-after.png'), fullPage: true });
 
   await page.goto(`http://127.0.0.1:${port}/mixed.html`, { waitUntil: 'domcontentloaded' });
+  await page.waitForFunction(() => document.documentElement.dataset.plamoState === 'already-target', null, { timeout: 20_000 });
+  const declared = await page.evaluate(() => ({
+    state: document.documentElement.dataset.plamoState,
+    japaneseHeading: document.querySelector('main > h1')?.textContent,
+    englishHeading: document.querySelector('article h2')?.textContent,
+    englishParagraph: document.querySelector('article p')?.textContent,
+  }));
+  console.log(JSON.stringify({ declared }, null, 2));
+  await page.screenshot({ path: join(artifacts, 'mixed-declared-target.png'), fullPage: true });
+  const englishHeadingSource = 'How regional failover works';
+  const englishParagraphSource = 'When a primary region becomes unavailable, the control plane promotes a standby region and updates the global DNS record.';
+  if (declared.state !== 'already-target'
+    || declared.japaneseHeading !== '海外の掲示板から'
+    || declared.englishHeading !== englishHeadingSource
+    || declared.englishParagraph !== englishParagraphSource) {
+    throw new Error(`a page declaring the target language was translated: ${JSON.stringify(declared)}`);
+  }
+
+  // Asking for the translation is what turns it on; the Japanese blocks stay as they are.
+  const toTab = (message) => worker.evaluate(async (msg) => {
+    const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
+    return chrome.tabs.sendMessage(tab.id, msg);
+  }, message);
+  await toTab({ type: 'ui:translate' });
   await page.waitForFunction(() => document.documentElement.dataset.plamoState === 'done', null, { timeout: 45_000 });
   const mixed = await page.evaluate(() => ({
     state: document.documentElement.dataset.plamoState,
@@ -185,8 +209,6 @@ try {
   }));
   console.log(JSON.stringify({ mixed }, null, 2));
   await page.screenshot({ path: join(artifacts, 'mixed-after.png'), fullPage: true });
-  const englishHeadingSource = 'How regional failover works';
-  const englishParagraphSource = 'When a primary region becomes unavailable, the control plane promotes a standby region and updates the global DNS record.';
   const mixedOk = mixed.japaneseHeading === '海外の掲示板から'
     && mixed.japaneseNote?.startsWith('このページでは')
     && mixed.englishHeading !== englishHeadingSource
@@ -196,6 +218,18 @@ try {
     && mixed.japaneseComment === 'これは日本語のコメントです。翻訳しないでください。';
   if (!mixedOk) {
     throw new Error(`mixed language page was not handled as expected: ${JSON.stringify(mixed)}`);
+  }
+
+  await toTab({ type: 'ui:restore' });
+  await page.waitForTimeout(800);
+  const restored = await page.evaluate(() => ({
+    state: document.documentElement.dataset.plamoState,
+    englishHeading: document.querySelector('article h2')?.textContent,
+    englishParagraph: document.querySelector('article p')?.textContent,
+  }));
+  console.log(JSON.stringify({ restored }, null, 2));
+  if (restored.englishHeading !== englishHeadingSource || restored.englishParagraph !== englishParagraphSource) {
+    throw new Error(`restore did not return the source: ${JSON.stringify(restored)}`);
   }
 
   const siteOrigin = `http://127.0.0.1:${port}`;

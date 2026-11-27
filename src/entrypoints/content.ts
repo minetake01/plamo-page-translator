@@ -19,7 +19,7 @@ import {
 } from '../lib/dom';
 import { applyMarkdown, restoreMarkdown, serializeInline, type MarkdownState } from '../lib/markdown';
 import { send } from '../lib/messages';
-import { blockSourceLang, isLikelyTargetBlock, normalizeLanguage, refinePageLanguage } from '../lib/languages';
+import { blockSourceLang, isLikelyTargetBlock, normalizeLanguage, refinePageLanguage, sameLanguage } from '../lib/languages';
 import { pathPattern, skeletonSignature, viewportClass } from '../lib/profile';
 import { shouldAutoTranslate, sitePolicyFor, STORAGE_KEY } from '../lib/settings';
 import type {
@@ -40,8 +40,12 @@ let failedUnits = 0;
 let geminiCalls = 0;
 let geminiRegions = 0;
 
-/** What the user asked for. Only an explicit translate request clears `original`. */
-let intent: 'auto' | 'original' = 'auto';
+/**
+ * What the user asked for in this document. `manual` is a page that declares the target
+ * language but that the user has turned translation on for; `auto` follows the settings and
+ * the page's own declaration; `source` means the original is showing.
+ */
+let mode: 'auto' | 'manual' | 'source' = 'auto';
 /** Bumped by a restore so that in-flight requests stop applying. */
 let generation = 0;
 let running = false;
@@ -288,7 +292,7 @@ async function translatePass(): Promise<void> {
       const queueIndex = cursor;
       cursor += 1;
       if (queueIndex >= units.length) return;
-      if (runGeneration !== generation || intent === 'original') return;
+      if (runGeneration !== generation || mode === 'source') return;
       const unit = units[queueIndex];
       if (!unit) return;
       let ok = false;
@@ -318,8 +322,35 @@ async function translatePass(): Promise<void> {
   });
 }
 
+/** The page declares itself to be in the language we would translate it into. */
+function declaresTargetLanguage(): boolean {
+  return sameLanguage(document.documentElement.lang, targetLanguage());
+}
+
+/**
+ * The status to show instead of translating. A page that declares the target language stays
+ * in the source until the user asks for it, so browsing in your own language does not
+ * translate the foreign text a page quotes. An explicit site policy still wins.
+ */
+function blockedStatus(current: Settings): Status | undefined {
+  const policy = sitePolicyFor(current, location.origin);
+  if (policy === 'never') {
+    return { state: 'idle', translated: 0, total: 0, message: 'このサイトは翻訳しない設定です' };
+  }
+  if (!shouldAutoTranslate(current, location.origin)) {
+    return { state: 'idle', translated: 0, total: 0, message: '自動翻訳はオフです' };
+  }
+  if (pageOptOut(document)) {
+    return { state: 'idle', translated: 0, total: 0, message: 'このページは翻訳しない設定です' };
+  }
+  if (policy !== 'always' && declaresTargetLanguage()) {
+    return { state: 'already-target', translated: 0, total: 0, message: 'このページは翻訳先の言語です。「翻訳する」で翻訳できます' };
+  }
+  return undefined;
+}
+
 async function start(force = false): Promise<void> {
-  if (intent === 'original' && !force) return;
+  if (mode === 'source' && !force) return;
   if (running) {
     rerun = true;
     rerunForce = rerunForce || force;
@@ -328,25 +359,19 @@ async function start(force = false): Promise<void> {
   running = true;
   try {
     settings = await send<Settings>({ type: 'settings:get' });
-    if (!force && !shouldAutoTranslate(settings, location.origin)) {
-      setStatus({
-        state: 'idle',
-        translated: 0,
-        total: 0,
-        message: sitePolicyFor(settings, location.origin) === 'never' ? 'このサイトは翻訳しない設定です' : '自動翻訳はオフです',
-      });
-      return;
-    }
-    if (!force && pageOptOut(document)) {
-      setStatus({ state: 'idle', translated: 0, total: 0, message: 'このページは翻訳しない設定です' });
-      return;
+    if (!force && mode === 'auto') {
+      const blocked = blockedStatus(settings);
+      if (blocked) {
+        setStatus(blocked);
+        return;
+      }
     }
     await ensurePageLanguage();
     if (!profile) {
       const matched = await matchProfile();
       if (!matched && findTranslatableUnits(document, [], { isOwn }).length > 0) await learnProfile();
     }
-    if (intent === 'original') return;
+    if (mode === 'source') return;
     await translatePass();
     startObserver();
   } catch (error) {
@@ -363,7 +388,7 @@ async function start(force = false): Promise<void> {
 }
 
 function restoreAll(): void {
-  intent = 'original';
+  mode = 'source';
   generation += 1;
   stopObserver();
   for (let index = applied.length - 1; index >= 0; index -= 1) {
@@ -380,7 +405,7 @@ function restoreAll(): void {
 }
 
 function translateNow(): void {
-  intent = 'auto';
+  mode = 'manual';
   void start(true);
 }
 
@@ -428,7 +453,8 @@ async function applyManualAction(target: RegionTarget, action: 'translate' | 'sk
   );
   if (existing >= 0) currentProfile.regions[existing] = rule;
   else currentProfile.regions.unshift(rule);
-  if (intent === 'original') intent = 'auto';
+  // Changing a region is an explicit request to translate this page.
+  mode = 'manual';
   // In-flight translations carry the old rules and must not land on the rebuilt runs.
   generation += 1;
   restoreAround(target);
@@ -857,7 +883,7 @@ function schedulePass(delay = 600): void {
 function startObserver(): void {
   if (observer || !document.body) return;
   observer = new MutationObserver((records) => {
-    if (intent === 'original') return;
+    if (mode === 'source') return;
     if (records.some((record) => !isOwnRecord(record))) schedulePass();
   });
   // Panels and menus are revealed by attributes (a class, `hidden`, `aria-hidden`), not by
@@ -973,7 +999,7 @@ async function captureFullPage(regions: RegionInfo[]): Promise<string | undefine
 
 browser.runtime.onMessage.addListener((message: ContentMessage) => {
   if (message?.type === 'ui:toggle') {
-    if (intent === 'original') translateNow();
+    if (mode === 'source') translateNow();
     else restoreAll();
     return Promise.resolve({ ok: true });
   }
@@ -1008,7 +1034,7 @@ async function applySettingsChange(): Promise<void> {
     }
     return;
   }
-  if (previousPolicy === 'never') intent = 'auto';
+  if (previousPolicy === 'never') mode = 'auto';
   void start(false);
 }
 
@@ -1029,7 +1055,9 @@ window.setInterval(() => {
   profile = null;
   pageLang = '';
   failedUnits = 0;
-  if (intent === 'original') return;
+  if (mode === 'source') return;
+  // A new route is a new page: the default decision applies again.
+  mode = 'auto';
   void start(false);
 }, 1_000);
 
