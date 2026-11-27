@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
  * - "restore" sticks across DOM churn, hash changes and history.pushState
  * - a manual skip rule wins inside a translate region
  * - a table column and the same part of every list item are judged as their own regions
+ * - the region editor outlines every region and applies a pick to a column / repeated part
  */
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -214,9 +215,11 @@ try {
   check('repeated: stamps kept', await page.evaluate(() => Array.from(document.querySelectorAll('.stamp')).map((e) => e.textContent.trim())), ['build 2026.11.3', 'build 2026.11.2', 'build 2026.11.1']);
   check('repeated: titles translated', await page.evaluate(() => Array.from(document.querySelectorAll('#posts h3')).every((e) => /[\u3040-\u30ff\u4e00-\u9fff]/.test(e.textContent))), true);
 
-  // 9. The picker can widen a pick to its table column.
+  // 9. The editor can widen a pick to its table column.
   await toTab({ type: 'ui:restore' });
-  await toTab({ type: 'ui:pick' });
+  await page.waitForTimeout(500);
+  await toTab({ type: 'ui:preview' });
+  await page.waitForFunction(() => Boolean(document.querySelector('[data-plamo-own="true"]')?.shadowRoot?.querySelector('.box')), null, { timeout: 10_000 });
   const description = page.locator('#files tbody tr:first-child td:nth-child(2)');
   await description.hover();
   await description.click();
@@ -228,6 +231,85 @@ try {
   const afterPick = await page.evaluate(() => Array.from(document.querySelectorAll('#files tbody tr')).map((row) => row.cells[1].textContent.trim()));
   check('picker: column skip keeps every description', afterPick, ['Command line tool for Linux servers', 'Command line tool for macOS laptops', 'Background agent for Windows machines']);
   check('picker: rest still translated', /[\u3040-\u30ff]/.test(await text('h1')), true);
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+
+  // 10. The editor outlines every region and can flip a region or a picked part.
+  await toTab({ type: 'ui:restore' });
+  await page.waitForTimeout(500);
+  await toTab({ type: 'ui:preview' });
+  await page.waitForFunction(() => Boolean(document.querySelector('[data-plamo-own="true"]')?.shadowRoot?.querySelector('.box')), null, { timeout: 10_000 });
+  const overlay = () => page.evaluate(() => {
+    const root = document.querySelector('[data-plamo-own="true"]')?.shadowRoot;
+    return {
+      open: Boolean(root),
+      count: root?.querySelector('.count')?.textContent ?? '',
+      boxes: Array.from(root?.querySelectorAll('.box') ?? []).map((box) => ({
+        region: box.dataset.region ?? '',
+        className: box.className,
+      })),
+    };
+  });
+  const boxFor = (selector) => page.evaluate((query) => {
+    const root = document.querySelector('[data-plamo-own="true"]')?.shadowRoot;
+    const target = document.querySelector(query);
+    if (!root || !target) return null;
+    const hit = target.getBoundingClientRect();
+    const x = hit.left + hit.width / 2;
+    const y = hit.top + hit.height / 2;
+    let best = null;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (const box of root.querySelectorAll('.box')) {
+      const rect = box.getBoundingClientRect();
+      if (x < rect.left || x > rect.right || y < rect.top || y > rect.bottom) continue;
+      const area = rect.width * rect.height;
+      if (area >= bestArea) continue;
+      bestArea = area;
+      best = { region: box.dataset.region ?? '', className: box.className };
+    }
+    return best;
+  }, selector);
+  const before = await overlay();
+  const descriptionBox = await boxFor('#files tbody tr:first-child td:nth-child(2)');
+  const titleBox = await boxFor('#posts h3');
+  check('editor: outlines are open', before.open, true);
+  check('editor: enabled and disabled regions are marked', before.boxes.some((box) => box.className.includes('enabled')) && before.boxes.some((box) => box.className.includes('disabled')), true);
+  check('editor: counts the enabled regions', /^\d+ \/ \d+ 領域を翻訳$/.test(before.count), true);
+  check('editor: the skipped column is disabled', descriptionBox?.className.includes('disabled'), true);
+  check('editor: the title part is enabled', titleBox?.className.includes('enabled'), true);
+
+  await page.locator('#files tbody tr:first-child td:nth-child(2)').click();
+  await page.locator('button[data-scope="column"]').click();
+  await page.locator('button[data-action="translate"]').click();
+  await page.waitForFunction(
+    () => Array.from(document.querySelectorAll('#files tbody tr')).every((row) => /[\u3040-\u30ff]/.test(row.cells[1].textContent)),
+    null,
+    { timeout: 60_000 },
+  );
+  check('editor: enabling a region translates it', await page.evaluate(
+    () => Array.from(document.querySelectorAll('#files tbody tr')).every((row) => /[\u3040-\u30ff]/.test(row.cells[1].textContent)),
+  ), true);
+  const afterEnable = await overlay();
+  const enabledBox = await boxFor('#files tbody tr:first-child td:nth-child(2)');
+  check('editor: the outline follows the new state', enabledBox?.region === descriptionBox?.region && enabledBox?.className.includes('enabled'), true);
+  check('editor: the count follows', afterEnable.count !== before.count, true);
+
+  await page.locator('#posts h3').first().click();
+  await page.locator('button[data-scope="repeated"]').click();
+  await page.locator('button[data-action="skip"]').click();
+  await page.waitForFunction(
+    () => Array.from(document.querySelectorAll('#posts h3')).every((element) => /[A-Za-z]/.test(element.textContent)),
+    null,
+    { timeout: 60_000 },
+  );
+  check('editor: skipping a picked part restores it', await page.evaluate(
+    () => Array.from(document.querySelectorAll('#posts h3')).map((element) => element.textContent.trim()),
+  ), ['Faster uploads', 'Smaller installers', 'Better error messages']);
+  check('editor: the rest stays translated', /[\u3040-\u30ff\u4e00-\u9fff]/.test(await text('main h1')), true);
+
+  await page.keyboard.press('Escape');
+  await page.waitForTimeout(300);
+  check('editor: Esc closes the overlay', await page.evaluate(() => !document.querySelector('[data-plamo-own="true"]')), true);
 
   check('no page errors', errors.length, 0);
 } finally {

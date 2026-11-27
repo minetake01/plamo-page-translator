@@ -1,5 +1,6 @@
 import {
   buildRuleIndex,
+  collectPreviewRegions,
   collectRegions,
   contextFor,
   effectiveAction,
@@ -10,8 +11,9 @@ import {
   pageOptOut,
   pageScope,
   pickerScopes,
+  resolveTarget,
   stableSelector,
-  type PickerScope,
+  targetKey,
   type RuleIndex,
   type TextUnit,
 } from '../lib/dom';
@@ -20,7 +22,15 @@ import { send } from '../lib/messages';
 import { blockSourceLang, isLikelyTargetBlock, normalizeLanguage, refinePageLanguage } from '../lib/languages';
 import { pathPattern, skeletonSignature, viewportClass } from '../lib/profile';
 import { shouldAutoTranslate, sitePolicyFor, STORAGE_KEY } from '../lib/settings';
-import type { RegionAction, RegionInfo, RegionRule, Settings, SiteProfile, Status } from '../lib/types';
+import type {
+  RegionAction,
+  RegionInfo,
+  RegionRule,
+  RegionTarget,
+  Settings,
+  SiteProfile,
+  Status,
+} from '../lib/types';
 
 let settings: Settings | undefined;
 let status: Status = { state: 'idle', translated: 0, total: 0 };
@@ -43,7 +53,7 @@ const ownNodes = new Set<Node>();
 let observer: MutationObserver | null = null;
 let observerTimer: number | undefined;
 let lastUrl = currentUrl();
-let picker: (() => void) | null = null;
+let regionEditor: { close: () => void; refresh: () => void } | null = null;
 
 /** The document address ignoring a fragment, which only moves the viewport. */
 function currentUrl(): string {
@@ -366,11 +376,466 @@ function restoreAll(): void {
   applied = [];
   failedUnits = 0;
   setStatus({ state: 'idle', translated: 0, total: 0 });
+  regionEditor?.refresh();
 }
 
 function translateNow(): void {
   intent = 'auto';
   void start(true);
+}
+
+/**
+ * Restores every translated run that touches `target`, so a changed rule is applied from
+ * the source. An inline target is usually part of a larger run, so the run has to be
+ * rebuilt even when only a piece of it is inside the region.
+ */
+function restoreAround(target: RegionTarget): void {
+  let elements: Element[];
+  try {
+    elements = resolveTarget(document, target);
+  } catch {
+    return;
+  }
+  if (elements.length === 0) return;
+  const touches = (state: MarkdownState): boolean => elements.some(
+    (element) => element === state.parent || element.contains(state.parent) || state.parent.contains(element),
+  );
+  const remaining: MarkdownState[] = [];
+  for (const state of applied) {
+    if (!touches(state)) {
+      remaining.push(state);
+      continue;
+    }
+    if (state.parent.isConnected) restoreMarkdown(state);
+    unmarkOwn(state.originalNodes);
+    unmarkOwn(state.inserted);
+  }
+  applied = remaining;
+}
+
+/**
+ * Saves a manual region decision and re-applies it to the page. Turning a region off
+ * restores what it already replaced, and turning one on reaches text that an earlier run
+ * had replaced but a structural rule would otherwise keep skipping.
+ */
+async function applyManualAction(target: RegionTarget, action: 'translate' | 'skip'): Promise<void> {
+  const currentProfile = profile ?? await learnProfile();
+  if (!currentProfile) throw new Error('構造プロファイルを作成できませんでした');
+  const rule: RegionRule = { target, action, source: 'manual', confidence: 1, scope: 'profile' };
+  await send({ type: 'profile:saveRule', profileId: currentProfile.id, rule });
+  const existing = currentProfile.regions.findIndex(
+    (candidate) => targetKey(candidate.target) === targetKey(rule.target) && candidate.scope === rule.scope,
+  );
+  if (existing >= 0) currentProfile.regions[existing] = rule;
+  else currentProfile.regions.unshift(rule);
+  if (intent === 'original') intent = 'auto';
+  // In-flight translations carry the old rules and must not land on the rebuilt runs.
+  generation += 1;
+  restoreAround(target);
+  void start(true);
+}
+
+/**
+ * One page-level editor for both seeing and changing the regions. Every region is outlined
+ * (solid rose = translated, dashed slate = left alone); hovering labels the element under
+ * the pointer, and clicking it offers that element, the region around it, the same part of
+ * every item, or a table column, followed by translate/skip. The outlines follow scrolling
+ * and reflow, and the editor stays open so several decisions can be made in a row.
+ */
+function startRegionEditor(): void {
+  if (regionEditor) {
+    regionEditor.refresh();
+    return;
+  }
+  const host = document.createElement('div');
+  host.dataset.plamoOwn = 'true';
+  host.setAttribute('translate', 'no');
+  host.className = 'notranslate';
+  host.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;z-index:2147483647;pointer-events:none';
+  const shadow = host.attachShadow({ mode: 'open' });
+  shadow.innerHTML = `
+    <style>
+      :host{all:initial}
+      #boxes{position:fixed;left:0;top:0;width:0;height:0}
+      .box{position:fixed;box-sizing:border-box;margin:0;padding:0;border-radius:3px;pointer-events:none}
+      .box.enabled{border:2px solid #e11d48;background:rgba(225,29,72,.14)}
+      .box.disabled{border:2px dashed #475569;background:rgba(71,85,105,.18)}
+      .scope{position:fixed;box-sizing:border-box;border:2px dashed #0284c7;background:rgba(2,132,199,.08);border-radius:3px;pointer-events:none}
+      #outline{position:fixed;border:3px solid #0284c7;background:rgba(2,132,199,.08);border-radius:2px;display:none;pointer-events:none}
+      #tag{position:fixed;background:#0284c7;color:#fff;font:600 11px/1.4 "Segoe UI",system-ui,sans-serif;padding:3px 7px;border-radius:4px;display:none;pointer-events:none;max-width:60vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      #select{position:fixed;display:none;flex-direction:column;gap:6px;background:#111827;padding:6px;border-radius:8px;pointer-events:auto;box-shadow:0 8px 30px rgba(0,0,0,.35);max-width:min(92vw,460px)}
+      #select .row{display:flex;gap:6px;flex-wrap:wrap}
+      #select button{border:0;border-radius:5px;padding:7px 10px;font:600 12px "Segoe UI",system-ui,sans-serif;cursor:pointer;background:#e5e7eb;color:#111827}
+      #select button.primary{background:#e11d48;color:#fff}
+      #select button.ghost{background:#374151;color:#fff}
+      #select button[data-scope]{background:#374151;color:#d1d5db}
+      #select button[data-scope][aria-pressed="true"]{background:#f9fafb;color:#111827}
+      #select button:disabled{cursor:progress;opacity:.6}
+      .bar{position:fixed;left:50%;bottom:18px;transform:translateX(-50%);display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;max-width:min(92vw,860px);padding:9px 12px;border-radius:12px;background:#111827;color:#e5e7eb;box-shadow:0 12px 40px rgba(0,0,0,.35);pointer-events:auto;font:12px/1.4 "Segoe UI",system-ui,sans-serif}
+      .legend{display:flex;align-items:center;gap:5px;white-space:nowrap}
+      .title{font-weight:600;color:#f9fafb;white-space:nowrap}
+      .legend i{display:inline-block;width:11px;height:11px;border-radius:2px}
+      .legend i.on{border:2px solid #e11d48;background:rgba(225,29,72,.3)}
+      .legend i.off{border:2px dashed #94a3b8;background:rgba(148,163,184,.25)}
+      .count,.hint{color:#94a3b8;white-space:nowrap}
+      .bar button{border:0;border-radius:6px;padding:6px 10px;font:600 12px "Segoe UI",system-ui,sans-serif;cursor:pointer;background:#374151;color:#e5e7eb}
+      .bar button:hover{background:#4b5563}
+      .bar button.close{background:#f9fafb;color:#111827}
+      .bar button.close:hover{background:#e5e7eb}
+    </style>
+    <div id="boxes"></div>
+    <div id="scopes"></div>
+    <div id="outline"></div>
+    <div id="tag"></div>
+    <div id="select">
+      <div class="row" id="scope-buttons"></div>
+      <div class="row">
+        <button data-action="translate" class="primary" type="button">翻訳する</button>
+        <button data-action="skip" class="ghost" type="button">翻訳しない</button>
+        <button data-action="cancel" type="button">キャンセル</button>
+      </div>
+    </div>
+    <div class="bar">
+      <span class="title">領域プレビュー</span>
+      <span class="legend"><i class="on"></i>翻訳する</span>
+      <span class="legend"><i class="off"></i>翻訳しない</span>
+      <span class="count"></span>
+      <span class="hint">要素をクリックで選択 ・ Esc で終了</span>
+      <button data-action="refresh" type="button">更新</button>
+      <button data-action="close" class="close" type="button">閉じる</button>
+    </div>`;
+  document.documentElement.append(host);
+  const layer = shadow.querySelector<HTMLElement>('#boxes')!;
+  const scopeLayer = shadow.querySelector<HTMLElement>('#scopes')!;
+  const outline = shadow.querySelector<HTMLElement>('#outline')!;
+  const tag = shadow.querySelector<HTMLElement>('#tag')!;
+  const select = shadow.querySelector<HTMLElement>('#select')!;
+  const scopeButtons = shadow.querySelector<HTMLElement>('#scope-buttons')!;
+  const actionButtons = Array.from(select.querySelectorAll<HTMLButtonElement>('button[data-action]'));
+  const bar = shadow.querySelector<HTMLElement>('.bar')!;
+  const count = shadow.querySelector<HTMLElement>('.count')!;
+  interface PlacedBox { element: Element; box: HTMLElement; clips: Element[] }
+  interface EditorScope { id: string; label: string; target: RegionTarget }
+  let regions: RegionInfo[] = [];
+  let index = buildRuleIndex(document, []);
+  let placed: PlacedBox[] = [];
+  let scopePlaced: PlacedBox[] = [];
+  let scopes: EditorScope[] = [];
+  let chosen: EditorScope | null = null;
+  let current: Element | null = null;
+  let applying = false;
+  let placeFrame = 0;
+  let placeTimer = 0;
+
+  const actionLabel = (enabled: boolean): string => enabled ? '翻訳する' : '翻訳しない';
+
+  /** Scroll containers that clip an element, so a box never escapes its scroller. */
+  const clippingAncestors = (element: Element): Element[] => {
+    const clips: Element[] = [];
+    for (let parent = element.parentElement; parent; parent = parent.parentElement) {
+      const style = getComputedStyle(parent);
+      if (style.overflowX === 'visible' && style.overflowY === 'visible') continue;
+      clips.push(parent);
+    }
+    return clips;
+  };
+
+  const placeOutline = (): void => {
+    if (!current?.isConnected) {
+      outline.style.display = 'none';
+      tag.style.display = 'none';
+      return;
+    }
+    const rect = current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      outline.style.display = 'none';
+      tag.style.display = 'none';
+      return;
+    }
+    outline.style.display = 'block';
+    outline.style.left = `${rect.left}px`;
+    outline.style.top = `${rect.top}px`;
+    outline.style.width = `${rect.width}px`;
+    outline.style.height = `${rect.height}px`;
+    tag.style.display = 'block';
+    tag.style.left = `${Math.max(4, rect.left)}px`;
+    tag.style.top = `${Math.max(4, rect.top - 22)}px`;
+  };
+
+  const place = (): void => {
+    placeFrame = 0;
+    const clipRects = new Map<Element, DOMRect>();
+    const clipRectOf = (element: Element): DOMRect => {
+      const cached = clipRects.get(element);
+      if (cached) return cached;
+      const rect = element.getBoundingClientRect();
+      clipRects.set(element, rect);
+      return rect;
+    };
+    const position = (items: PlacedBox[]): void => {
+      for (const { element, box, clips } of items) {
+        const rect = element.getBoundingClientRect();
+        if (!element.isConnected || rect.width <= 0 || rect.height <= 0) {
+          box.hidden = true;
+          continue;
+        }
+        let left = Math.max(rect.left, 0);
+        let top = Math.max(rect.top, 0);
+        let right = Math.min(rect.right, window.innerWidth);
+        let bottom = Math.min(rect.bottom, window.innerHeight);
+        for (const clip of clips) {
+          const clipRect = clipRectOf(clip);
+          left = Math.max(left, clipRect.left);
+          top = Math.max(top, clipRect.top);
+          right = Math.min(right, clipRect.right);
+          bottom = Math.min(bottom, clipRect.bottom);
+        }
+        if (right - left < 2 || bottom - top < 2) {
+          box.hidden = true;
+          continue;
+        }
+        box.hidden = false;
+        box.style.cssText = `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px`;
+      }
+    };
+    position(placed);
+    position(scopePlaced);
+    placeOutline();
+  };
+
+  const schedulePlace = (): void => {
+    if (placeFrame !== 0) return;
+    placeFrame = window.requestAnimationFrame(place);
+  };
+
+  /** Outlines every element the chosen scope would change. */
+  const showScope = (scope: EditorScope | null): void => {
+    scopeLayer.replaceChildren();
+    scopePlaced = [];
+    if (!scope) return;
+    let elements: Element[];
+    try {
+      elements = resolveTarget(document, scope.target);
+    } catch {
+      return;
+    }
+    for (const element of elements.slice(0, 200)) {
+      const box = document.createElement('div');
+      box.className = 'scope';
+      scopePlaced.push({ element, box, clips: clippingAncestors(element) });
+      scopeLayer.append(box);
+    }
+    place();
+  };
+
+  const renderBoxes = (): void => {
+    layer.replaceChildren();
+    placed = [];
+    count.style.color = '';
+    count.title = '';
+    for (const region of regions) {
+      const enabled = region.action !== 'skip';
+      let elements: Element[];
+      try {
+        elements = resolveTarget(document, region.target);
+      } catch {
+        continue;
+      }
+      for (const element of elements.slice(0, region.boxes.length)) {
+        const box = document.createElement('div');
+        box.className = `box ${enabled ? 'enabled' : 'disabled'}`;
+        box.dataset.region = region.id;
+        placed.push({ element, box, clips: clippingAncestors(element) });
+        layer.append(box);
+      }
+    }
+    const enabled = regions.filter((region) => region.action !== 'skip').length;
+    count.textContent = `${enabled} / ${regions.length} 領域を翻訳`;
+    place();
+  };
+
+  const refresh = (): void => {
+    index = buildRuleIndex(document, profile?.regions ?? []);
+    regions = collectPreviewRegions(document, index);
+    renderBoxes();
+    showScope(chosen);
+  };
+
+  /** The smallest preview region that contains `element`, if any. */
+  const regionFor = (element: Element): RegionInfo | undefined => {
+    let best: RegionInfo | undefined;
+    let bestArea = Number.POSITIVE_INFINITY;
+    for (const region of regions) {
+      let elements: Element[];
+      try {
+        elements = resolveTarget(document, region.target);
+      } catch {
+        continue;
+      }
+      if (!elements.some((candidate) => candidate === element || candidate.contains(element))) continue;
+      const rect = elements[0]?.getBoundingClientRect();
+      const area = rect ? Math.max(1, rect.width * rect.height) : Number.POSITIVE_INFINITY;
+      if (area < bestArea) {
+        bestArea = area;
+        best = region;
+      }
+    }
+    return best;
+  };
+
+  const showHover = (element: Element): void => {
+    current = element;
+    const enabled = effectiveAction(element, index) !== 'skip';
+    tag.textContent = `${element.localName}${element.id ? `#${element.id}` : ''} — ${actionLabel(enabled)} — ${stableSelector(element)}`;
+    placeOutline();
+  };
+
+  const hideSelect = (): void => {
+    chosen = null;
+    scopes = [];
+    select.style.display = 'none';
+    scopeButtons.replaceChildren();
+    showScope(null);
+  };
+
+  const showSelect = (x: number, y: number): void => {
+    select.style.display = 'flex';
+    const width = select.offsetWidth || 360;
+    const height = select.offsetHeight || 120;
+    select.style.left = `${Math.max(8, Math.min(window.innerWidth - width - 8, x + 10))}px`;
+    // Keep the choices above the bottom bar.
+    select.style.top = `${Math.max(8, Math.min(window.innerHeight - height - 70, y + 12))}px`;
+  };
+
+  const openSelect = (element: Element, x: number, y: number): void => {
+    current = element;
+    scopes = pickerScopes(element).map((scope) => ({ id: scope.id, label: scope.label, target: scope.target }));
+    const region = regionFor(element);
+    if (region && !scopes.some((scope) => targetKey(scope.target) === targetKey(region.target))) {
+      scopes.splice(Math.min(1, scopes.length), 0, {
+        id: 'region',
+        label: `この領域（${actionLabel(region.action !== 'skip')}）`,
+        target: region.target,
+      });
+    }
+    chosen = scopes[0] ?? null;
+    scopeButtons.replaceChildren(...scopes.map((scope) => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.dataset.scope = scope.id;
+      button.textContent = scope.label;
+      button.setAttribute('aria-pressed', String(scope.id === chosen?.id));
+      return button;
+    }));
+    showScope(chosen);
+    const enabled = effectiveAction(element, index) !== 'skip';
+    tag.textContent = `${element.localName}${element.id ? `#${element.id}` : ''} — ${actionLabel(enabled)} — ${stableSelector(element)}`;
+    placeOutline();
+    showSelect(x, y);
+  };
+
+  const applyScope = async (action: 'translate' | 'skip'): Promise<void> => {
+    if (!chosen || applying) return;
+    const target = chosen.target;
+    applying = true;
+    for (const button of actionButtons) button.disabled = true;
+    let failure: string | undefined;
+    try {
+      await applyManualAction(target, action);
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error);
+      setStatus({ state: 'error', translated: 0, total: 0, message: failure });
+    } finally {
+      applying = false;
+      for (const button of actionButtons) button.disabled = false;
+      hideSelect();
+      refresh();
+    }
+    if (failure !== undefined) {
+      count.textContent = '切り替えに失敗しました';
+      count.title = failure;
+      count.style.color = '#fca5a5';
+    }
+  };
+
+  const close = (): void => {
+    window.clearInterval(placeTimer);
+    if (placeFrame !== 0) window.cancelAnimationFrame(placeFrame);
+    window.removeEventListener('resize', onResize);
+    document.removeEventListener('mousemove', onMove, true);
+    document.removeEventListener('click', onClick, true);
+    document.removeEventListener('scroll', schedulePlace, true);
+    document.removeEventListener('keydown', onKey, true);
+    host.remove();
+    regionEditor = null;
+  };
+  const onResize = (): void => {
+    hideSelect();
+    refresh();
+  };
+  const onMove = (event: MouseEvent): void => {
+    if (chosen) return;
+    const element = document.elementFromPoint(event.clientX, event.clientY);
+    if (!element || element === host || element.getRootNode() === shadow) return;
+    showHover(element);
+  };
+  const onClick = (event: MouseEvent): void => {
+    if (event.composedPath().includes(host)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (chosen || applying) return;
+    const element = document.elementFromPoint(event.clientX, event.clientY);
+    if (!element || element === host || element.getRootNode() === shadow) return;
+    openSelect(element, event.clientX, event.clientY);
+  };
+  const onKey = (event: KeyboardEvent): void => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (chosen) hideSelect();
+    else close();
+  };
+  scopeButtons.addEventListener('click', (event) => {
+    event.stopPropagation();
+    const id = (event.target as Element | null)?.closest<HTMLButtonElement>('button[data-scope]')?.dataset.scope;
+    const scope = scopes.find((candidate) => candidate.id === id);
+    if (!scope) return;
+    chosen = scope;
+    for (const button of Array.from(scopeButtons.children)) {
+      button.setAttribute('aria-pressed', String((button as HTMLElement).dataset.scope === scope.id));
+    }
+    showScope(scope);
+  });
+  select.addEventListener('click', (event) => {
+    const button = (event.target as Element | null)?.closest<HTMLButtonElement>('button[data-action]');
+    if (!button) return;
+    event.stopPropagation();
+    if (button.dataset.action === 'cancel') hideSelect();
+    else if (button.dataset.action === 'translate' || button.dataset.action === 'skip') {
+      void applyScope(button.dataset.action);
+    }
+  });
+  bar.addEventListener('click', (event) => {
+    const button = (event.target as Element | null)?.closest<HTMLButtonElement>('button[data-action]');
+    if (!button) return;
+    event.stopPropagation();
+    if (button.dataset.action === 'close') close();
+    else refresh();
+  });
+  window.addEventListener('resize', onResize);
+  document.addEventListener('mousemove', onMove, true);
+  document.addEventListener('click', onClick, true);
+  // Capture catches the document and every nested scroll container the boxes sit in.
+  document.addEventListener('scroll', schedulePlace, true);
+  document.addEventListener('keydown', onKey, true);
+  // Translation reflows the page without scrolling; re-measure often enough to follow it.
+  placeTimer = window.setInterval(schedulePlace, 750);
+  regionEditor = { close, refresh };
+  refresh();
+}
+
+interface ContentMessage {
+  type?: string;
 }
 
 function isOwnRecord(record: MutationRecord): boolean {
@@ -506,146 +971,7 @@ async function captureFullPage(regions: RegionInfo[]): Promise<string | undefine
   return canvas.toDataURL('image/jpeg', 0.82);
 }
 
-function startPicker(): void {
-  if (picker) return;
-  const host = document.createElement('div');
-  host.dataset.plamoOwn = 'true';
-  host.setAttribute('translate', 'no');
-  host.className = 'notranslate';
-  host.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none';
-  const shadow = host.attachShadow({ mode: 'open' });
-  shadow.innerHTML = `
-    <style>
-      #outline{position:fixed;border:3px solid #e11d48;background:rgba(225,29,72,.08);display:none;pointer-events:none}
-      #tag{position:fixed;background:#e11d48;color:#fff;font:600 12px/1.4 Segoe UI,Arial;padding:3px 7px;border-radius:3px;display:none;pointer-events:none;max-width:60vw;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-      .scope{position:fixed;border:2px dashed #e11d48;background:rgba(225,29,72,.12);pointer-events:none}
-      #bar{position:fixed;display:none;flex-direction:column;gap:6px;background:#111827;padding:6px;border-radius:8px;pointer-events:auto;box-shadow:0 8px 30px rgba(0,0,0,.35)}
-      .row{display:flex;gap:6px}
-      button{border:0;border-radius:5px;padding:7px 10px;font:600 12px Segoe UI,Arial;cursor:pointer;background:#e5e7eb;color:#111827}
-      button.primary{background:#e11d48;color:#fff}button.ghost{background:#374151;color:#fff}
-      button[data-scope]{background:#374151;color:#d1d5db}button[data-scope][aria-pressed="true"]{background:#f9fafb;color:#111827}
-    </style>
-    <div id="outline"></div><div id="tag"></div><div id="scopes"></div><div id="bar">
-      <div class="row" id="scope-buttons"></div>
-      <div class="row">
-        <button data-action="translate" class="primary">翻訳する</button>
-        <button data-action="skip" class="ghost">翻訳しない</button>
-        <button data-action="cancel">キャンセル</button>
-      </div>
-    </div>`;
-  document.documentElement.appendChild(host);
-  const outline = shadow.querySelector<HTMLElement>('#outline')!;
-  const tag = shadow.querySelector<HTMLElement>('#tag')!;
-  const bar = shadow.querySelector<HTMLElement>('#bar')!;
-  const scopeLayer = shadow.querySelector<HTMLElement>('#scopes')!;
-  const scopeButtons = shadow.querySelector<HTMLElement>('#scope-buttons')!;
-  let current: Element | null = null;
-  let scopes: Array<PickerScope> = [];
-  let chosen: PickerScope | null = null;
-
-  const choose = (scope: PickerScope): void => {
-    chosen = scope;
-    for (const button of Array.from(scopeButtons.children)) {
-      button.setAttribute('aria-pressed', String((button as HTMLElement).dataset.scope === scope.id));
-    }
-    scopeLayer.replaceChildren(...scope.elements.map((element) => {
-      const rect = element.getBoundingClientRect();
-      const box = document.createElement('div');
-      box.className = 'scope';
-      box.style.cssText = `left:${rect.left}px;top:${rect.top}px;width:${rect.width}px;height:${rect.height}px`;
-      return box;
-    }));
-  };
-
-  const onMove = (event: MouseEvent): void => {
-    if (chosen) return;
-    const element = document.elementFromPoint(event.clientX, event.clientY);
-    if (!element || host.contains(element)) return;
-    current = element;
-    const rect = element.getBoundingClientRect();
-    outline.style.display = 'block';
-    outline.style.left = `${rect.left}px`;
-    outline.style.top = `${rect.top}px`;
-    outline.style.width = `${rect.width}px`;
-    outline.style.height = `${rect.height}px`;
-    tag.style.display = 'block';
-    tag.style.left = `${Math.max(4, rect.left)}px`;
-    tag.style.top = `${Math.max(4, rect.top - 24)}px`;
-    tag.textContent = `${element.localName}${element.id ? `#${element.id}` : ''} — ${stableSelector(element)}`;
-  };
-  const onClick = (event: MouseEvent): void => {
-    if (event.composedPath().includes(host)) return;
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    if (chosen || !current || host.contains(current)) return;
-    scopes = pickerScopes(current);
-    scopeButtons.replaceChildren(...scopes.map((scope) => {
-      const button = document.createElement('button');
-      button.dataset.scope = scope.id;
-      button.textContent = scope.label;
-      return button;
-    }));
-    scopeButtons.hidden = scopes.length < 2;
-    choose(scopes[0]!);
-    outline.style.display = 'none';
-    const rect = current.getBoundingClientRect();
-    bar.style.display = 'flex';
-    bar.style.left = `${Math.max(8, Math.min(window.innerWidth - 360, rect.left))}px`;
-    bar.style.top = `${Math.max(8, Math.min(window.innerHeight - 100, rect.top + 8))}px`;
-  };
-  const cleanup = (): void => {
-    document.removeEventListener('mousemove', onMove, true);
-    document.removeEventListener('click', onClick, true);
-    document.removeEventListener('keydown', onKey, true);
-    host.remove();
-    picker = null;
-  };
-  scopeButtons.addEventListener('click', (event) => {
-    event.stopPropagation();
-    const id = (event.target as Element).closest<HTMLButtonElement>('button[data-scope]')?.dataset.scope;
-    const scope = scopes.find((candidate) => candidate.id === id);
-    if (scope) choose(scope);
-  });
-  const onKey = (event: KeyboardEvent): void => {
-    if (event.key === 'Escape') cleanup();
-  };
-  bar.addEventListener('click', async (event) => {
-    const button = (event.target as Element).closest<HTMLButtonElement>('button[data-action]');
-    if (!button) return;
-    event.stopPropagation();
-    const action = button.dataset.action;
-    if (action === 'cancel') {
-      cleanup();
-      return;
-    }
-    if (!chosen || (action !== 'translate' && action !== 'skip')) {
-      cleanup();
-      return;
-    }
-    const target = chosen.target;
-    cleanup();
-    const currentProfile = profile ?? await learnProfile();
-    if (!currentProfile) return;
-    const rule: RegionRule = {
-      target,
-      action,
-      source: 'manual',
-      confidence: 1,
-      scope: 'profile',
-    };
-    await send({ type: 'profile:saveRule', profileId: currentProfile.id, rule });
-    currentProfile.regions.unshift(rule);
-    // Re-resolve the rules against the current DOM, then translate what is left.
-    if (intent === 'original') intent = 'auto';
-    void start(true);
-  });
-  document.addEventListener('mousemove', onMove, true);
-  document.addEventListener('click', onClick, true);
-  document.addEventListener('keydown', onKey, true);
-  picker = cleanup;
-}
-
-browser.runtime.onMessage.addListener((message: { type?: string }) => {
+browser.runtime.onMessage.addListener((message: ContentMessage) => {
   if (message?.type === 'ui:toggle') {
     if (intent === 'original') translateNow();
     else restoreAll();
@@ -659,8 +985,8 @@ browser.runtime.onMessage.addListener((message: { type?: string }) => {
     restoreAll();
     return Promise.resolve({ ok: true });
   }
-  if (message?.type === 'ui:pick') {
-    startPicker();
+  if (message?.type === 'ui:preview') {
+    startRegionEditor();
     return Promise.resolve({ ok: true });
   }
   if (message?.type === 'ui:status') return Promise.resolve(status);
@@ -696,6 +1022,8 @@ window.setInterval(() => {
   const url = currentUrl();
   if (url === lastUrl) return;
   lastUrl = url;
+  // The regions belong to the page that was previewed, not to the next route.
+  regionEditor?.close();
   // A single-page navigation keeps the document, so the translated units stay restorable.
   // The next route can be in another language, so the page language is detected again.
   profile = null;

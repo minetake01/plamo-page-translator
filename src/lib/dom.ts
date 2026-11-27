@@ -801,3 +801,76 @@ export function collectRegions(document: Document, index: RuleIndex, limit = 30)
 export function needsDecision(region: RegionInfo): boolean {
   return region.confidence < 0.85 || region.mixed || region.action === 'descend';
 }
+
+/**
+ * The regions the on-page preview outlines: every place where the page switches between
+ * translated and left alone, including the areas that are left alone. `collectRegions`
+ * only reports the regions that still need a decision, so it drops skipped chrome; a
+ * preview has to show that chrome. A region whose text is entirely inside a skipped
+ * subtree is reported as skipped as well, because switching it on means forcing that text
+ * into translation.
+ */
+export function collectPreviewRegions(document: Document, index: RuleIndex, limit = 60): RegionInfo[] {
+  const regions: RegionInfo[] = [];
+  if (!document.body) return regions;
+  resetReadableLengths();
+  const push = (elements: Element[], target: RegionTarget, action: RegionAction, repeat?: string): void => {
+    if (regions.length >= limit) return;
+    const first = elements[0]!;
+    const stats = densityStats(elements);
+    if (stats.text.trim() === '') return;
+    const enabled = action !== 'skip' &&
+      elements.some((element) => translatableText(element, index).trim() !== '');
+    regions.push({
+      id: `r${regions.length}`,
+      target,
+      tag: first.localName,
+      role: first.getAttribute('role') ?? undefined,
+      level: 0,
+      boxes: elements.slice(0, MAX_OUTLINED_OCCURRENCES).map(boxOf),
+      repeat,
+      text: stats.text.slice(0, 80),
+      linkDensity: stats.linkDensity,
+      codeDensity: stats.codeDensity,
+      action: enabled ? 'translate' : 'skip',
+      confidence: elements.every((element) => index.rules.has(element)) ? 0.9 : 0.6,
+      mixed: stats.linkDensity > 0.2 && stats.linkDensity < 0.6,
+    });
+  };
+  const visit = (element: Element, inherited: RegionAction): void => {
+    if (regions.length >= limit) return;
+    if (isExcludedElement(element)) return;
+    const action = effectiveAction(element, index);
+    if (action === 'skip') {
+      if (inherited !== 'skip') push([element], { kind: 'selector', selector: stableSelector(element) }, 'skip');
+      // A manual translate rule inside a skipped area has to stay reachable, so follow the
+      // forced path down instead of dropping the subtree.
+      for (const child of Array.from(element.children)) {
+        if (index.forced.has(child) || index.forcedPaths.has(child)) visit(child, 'skip');
+      }
+      return;
+    }
+    const parts = repeatedParts(element);
+    if (parts.length > 0) {
+      for (const part of parts) {
+        push(part.occurrences, part.target, majorityAction(part.occurrences, index), part.repeat);
+      }
+      return;
+    }
+    // The page defaults to translating what no rule mentions, so a top-level wrapper with
+    // no opinion of its own is a translated region too; below it, only changes of action
+    // are regions.
+    const isTopLevel = element.parentElement === document.body;
+    if (action !== inherited || (isTopLevel && action === 'descend')) {
+      push([element], { kind: 'selector', selector: stableSelector(element) }, action);
+    }
+    const nextInherited = action === 'descend' ? inherited : action;
+    for (const child of Array.from(element.children)) {
+      if (isBlockElement(child)) visit(child, nextInherited);
+    }
+  };
+  for (const child of Array.from(document.body.children)) {
+    if (isBlockElement(child)) visit(child, 'descend');
+  }
+  return regions;
+}

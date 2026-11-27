@@ -32,9 +32,14 @@ function currentPolicy(): SitePolicy | 'auto' {
 }
 
 function renderPolicy(): void {
-  policyField.hidden = origin === '';
+  const unavailable = origin === '';
+  policyField.hidden = false;
+  policyField.title = unavailable ? 'このページではサイト設定を変更できません' : '';
   const policy = currentPolicy();
-  for (const input of policyInputs) input.checked = input.value === policy;
+  for (const input of policyInputs) {
+    input.disabled = unavailable;
+    input.checked = input.value === policy;
+  }
 }
 
 function badgeLabel(next: Status): string {
@@ -83,13 +88,16 @@ function refreshSoon(): void {
   window.setTimeout(() => void refreshStatus(), 1_200);
 }
 
-async function sendToTab(message: { type: string }): Promise<void> {
-  if (tabId === undefined) return;
+async function sendToTab(message: { type: string }, frameId?: number): Promise<boolean> {
+  if (tabId === undefined) return false;
   try {
-    await browser.tabs.sendMessage(tabId, message);
+    if (frameId === undefined) await browser.tabs.sendMessage(tabId, message);
+    else await browser.tabs.sendMessage(tabId, message, { frameId });
     refreshSoon();
+    return true;
   } catch {
     renderStatus({ state: 'idle', translated: 0, total: 0, message: 'このページでは利用できません' });
+    return false;
   }
 }
 
@@ -137,7 +145,10 @@ target.addEventListener('change', async () => {
 
 document.querySelector('#translate')?.addEventListener('click', () => { void sendToTab({ type: 'ui:translate' }); });
 document.querySelector('#restore')?.addEventListener('click', () => { void sendToTab({ type: 'ui:restore' }); });
-document.querySelector('#pick')?.addEventListener('click', () => { void sendToTab({ type: 'ui:pick' }); });
+document.querySelector('#preview-page')?.addEventListener('click', () => {
+  // The overlay lives on the page; close the popup so it is not in the way.
+  void sendToTab({ type: 'ui:preview' }, 0).then((shown) => { if (shown) window.close(); });
+});
 document.querySelector('#options')?.addEventListener('click', () => { void browser.runtime.openOptionsPage(); });
 
 for (const input of policyInputs) {

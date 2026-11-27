@@ -54,6 +54,7 @@ button.link { border: 0; background: transparent; color: #2563eb; padding: 0; }
 .segments label + label { border-left: 1px solid #cbd5e1; }
 .segments input { position: absolute; opacity: 0; }
 .segments label:has(input:checked) { background: #e11d48; color: #fff; font-weight: 600; }
+.segments label:has(input:disabled) { opacity: 0.55; cursor: default; }
 .segments input:focus-visible + span { outline: 2px solid #2563eb; outline-offset: 2px; border-radius: 4px; }
 .status { margin: 0; padding: 8px; border-radius: 7px; background: #eef2f7; color: #334155; font-size: 12px; }
 footer { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; border-top: 1px solid #e2e8f0; padding-top: 8px; }

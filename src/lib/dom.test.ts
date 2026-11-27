@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
   buildRuleIndex,
+  collectPreviewRegions,
   collectRegions,
   effectiveAction,
   findTranslatableUnits,
@@ -262,6 +263,84 @@ describe('collectRegions', () => {
       <section><h2>One</h2><p>${paragraph}</p></section>
       <section><h2>Two</h2><p>${paragraph}</p></section>
       <section><h2>Three</h2><p>${paragraph}</p></section>`)).toEqual([]);
+  });
+});
+
+describe('collectPreviewRegions', () => {
+  const regionsOf = (html: string, rules: RegionRule[] = []) => {
+    document.body.innerHTML = html;
+    return collectPreviewRegions(document, buildRuleIndex(document, rules));
+  };
+  const shape = (regions: ReturnType<typeof collectPreviewRegions>) =>
+    regions.map((region) => [region.tag, region.action]);
+
+  it('shows the chrome as disabled and the content as enabled', () => {
+    const regions = regionsOf(`
+      <header>Acme Cloud</header>
+      <nav><a href="/">Home</a><a href="/docs">Docs</a></nav>
+      <main><h1>How it works</h1><p>Body copy.</p></main>
+      <footer>Privacy · Terms</footer>`);
+    expect(shape(regions)).toEqual([
+      ['header', 'skip'],
+      ['nav', 'skip'],
+      ['main', 'translate'],
+      ['footer', 'skip'],
+    ]);
+  });
+
+  it('treats a top-level wrapper with no opinion as translated', () => {
+    const regions = regionsOf('<div id="root"><h1>Title</h1><p>Body copy.</p><nav><a href="/">Home</a></nav></div>');
+    expect(shape(regions)).toEqual([
+      ['div', 'translate'],
+      ['nav', 'skip'],
+    ]);
+  });
+
+  it('shows a skipped block inside translated content', () => {
+    const regions = regionsOf('<main><p>Body copy.</p><aside>Related links</aside></main>');
+    expect(shape(regions)).toEqual([
+      ['main', 'translate'],
+      ['aside', 'skip'],
+    ]);
+  });
+
+  it('keeps a manually translated element inside skipped chrome', () => {
+    const regions = regionsOf(
+      '<nav><span class="force-me">Force this</span><a href="/">Home</a></nav>',
+      [rule('.force-me', 'translate')],
+    );
+    expect(shape(regions)).toEqual([
+      ['nav', 'skip'],
+      ['span', 'translate'],
+    ]);
+    expect(document.querySelectorAll(regions[1]!.target.kind === 'selector' ? regions[1]!.target.selector : '')).toHaveLength(1);
+  });
+
+  it('does not walk into skipped chrome', () => {
+    const regions = regionsOf('<nav><div><a href="/">Home</a></div><div><a href="/docs">Docs</a></div></nav>');
+    expect(shape(regions)).toEqual([['nav', 'skip']]);
+  });
+
+  it('reports the action of every table column', () => {
+    const regions = regionsOf(`<main><table id="files">
+      <tr><th>Name</th><th>Description</th></tr>
+      <tr><td>acme-cli-linux.tar.gz</td><td>Command line tool for Linux servers</td></tr>
+      <tr><td>acme-agent.msi</td><td>Background agent for Windows machines</td></tr>
+    </table></main>`, [columnRule('#files', 0, 'skip')]);
+    expect(regions.slice(1).map((region) => region.target)).toEqual([
+      { kind: 'column', table: '#files', column: 0 },
+      { kind: 'column', table: '#files', column: 1 },
+    ]);
+    expect(regions.slice(1).map((region) => region.action)).toEqual(['skip', 'translate']);
+  });
+
+  it('disables a column whose text is all skipped', () => {
+    const regions = regionsOf(`<main><table id="t">
+      <tr><td>src</td><td>Initial commit</td><td><time datetime="2026-11-01">Nov 1, 2026</time></td></tr>
+      <tr><td>README.md</td><td>Update the docs</td><td><time datetime="2026-11-02">Nov 2, 2026</time></td></tr>
+    </table></main>`);
+    const when = regions.find((region) => region.tag === 'td' && region.text.includes('Nov 1'));
+    expect(when?.action).toBe('skip');
   });
 });
 

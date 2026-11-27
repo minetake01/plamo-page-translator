@@ -24,7 +24,8 @@ Firefox（Zen）/ Chrome 拡張。MVP 実装。
 - ボタン内のラベル・説明文も翻訳。
 - 構造プロファイルを保存し、同じ構造のページでは Gemini を呼ばない。
 - Gemini Decision 1 で言語判定・領域判定（任意。生成 LLM は使わない）。
-- 手動ピッカーで「翻訳する/しない」を指定。
+- ページ上に全領域の枠を描画する領域エディタ。実線/破線で「翻訳する/しない」を見分け、
+  クリックした要素・領域・各項目の同じ部分・表の列をその場で切り替える（Esc で終了）。
 - PLaMo（PFML3）と OpenAI 互換（chat/completions）の 2 プロトコル。
 
 ## セットアップ
@@ -70,8 +71,8 @@ plamo-page-translator/
 ├─ src/
 │  ├─ entrypoints/
 │  │  ├─ background.ts    # 設定、翻訳、Gemini、プロファイル、スクショ
-│  │  ├─ content.ts       # ゲート、スキャン、Markdown 再構築、ピッカー
-│  │  ├─ popup/           # 翻訳 ON/OFF、サイト別ルール、領域選択
+│  │  ├─ content.ts       # ゲート、スキャン、Markdown 再構築、領域エディタ
+│  │  ├─ popup/           # 翻訳 ON/OFF、サイト別ルール、領域エディタ
 │  │  └─ options/         # endpoint / protocol / Gemini / サイトルール設定
 │  └─ lib/
 │     ├─ markdown.ts      # Markdown 化・AST マッピング・復元
@@ -107,7 +108,9 @@ plamo-page-translator/
 - Shadow DOM 内のテキストは翻訳しない（Reddit の投稿タイトルなど）。
 - 原文を置換するため、サイト JS が `textContent` を読む場合は訳文が見える。
 - 動的コンテンツは MutationObserver で再走査するが、再翻訳の競合は完全ではない。
-- 手動ピッカーはトップフレームのみ。クロスオリジン iframe 内は各フレームの自動処理のみ。
+- 領域エディタはトップフレームのみ。クロスオリジン iframe 内は各フレームの自動処理のみ。
+- 領域エディタはブロック単位の領域を描く。インライン要素だけの領域は、それを含む列や
+  ブロックの有効/無効として表示される。
 - 全ページスクリーンショットはスクロール＋結合。固定要素は 2 枚目以降非表示。
 - `labels_only`（タブ/ボタンのラベルだけ訳す）は現状 `skip` として扱う。
 - Firefox/Zen は Selenium スモーク（`test/e2e/zen-smoke.py`）で確認。Chrome は Playwright で自動。
