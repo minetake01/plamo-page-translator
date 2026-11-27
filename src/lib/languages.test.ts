@@ -4,6 +4,7 @@ import {
   isLikelyTargetBlock,
   isProbablyTarget,
   normalizeLanguage,
+  refinePageLanguage,
 } from './languages';
 
 describe('normalizeLanguage', () => {
@@ -13,6 +14,21 @@ describe('normalizeLanguage', () => {
     expect(normalizeLanguage('zh-CN')).toBe('zh-hans');
     expect(normalizeLanguage('zh-TW')).toBe('zh-hant');
     expect(normalizeLanguage('xx')).toBeUndefined();
+  });
+});
+
+describe('refinePageLanguage', () => {
+  it('prefers kana over a Chinese detection', () => {
+    expect(refinePageLanguage('zh-hans', '会社概要と私たちのサービスについて紹介します。')).toBe('ja');
+  });
+
+  it('keeps the detector result when the page has no kana', () => {
+    expect(refinePageLanguage('en', 'The meeting was moved to next Monday.')).toBe('en');
+    expect(refinePageLanguage(undefined, 'Привет, мир')).toBe('ru');
+  });
+
+  it('does not turn an English page into Japanese for a single katakana word', () => {
+    expect(refinePageLanguage('en', `${'The guide explains regional failover. '.repeat(20)}ラーメン`)).toBe('en');
   });
 });
 
@@ -46,7 +62,52 @@ describe('isLikelyTargetBlock', () => {
 
   it('translates Latin blocks when the page language differs from the target', () => {
     expect(isLikelyTargetBlock('La réunion a été déplacée.', 'en', 'fr')).toBe(false);
-    expect(isLikelyTargetBlock('The meeting was moved.', 'en', 'ja')).toBe(true);
+    expect(isLikelyTargetBlock('The meeting was moved.', 'en', 'ja')).toBe(false);
+  });
+});
+
+describe('isLikelyTargetBlock on Japanese pages with kanji-only blocks', () => {
+  it('keeps kanji-only blocks that belong to a Japanese page', () => {
+    expect(isLikelyTargetBlock('東京都渋谷区', 'ja', 'ja')).toBe(true);
+    expect(isLikelyTargetBlock('株式会社東京観光', 'ja', 'ja')).toBe(true);
+    expect(isLikelyTargetBlock('2026年11月27日', 'ja', 'ja')).toBe(true);
+  });
+
+  it('keeps kanji-only blocks when the page language is unknown and the target is Japanese', () => {
+    expect(isLikelyTargetBlock('東京都渋谷区', 'ja', '')).toBe(true);
+  });
+
+  it('translates kanji-only blocks that belong to a Chinese page', () => {
+    expect(isLikelyTargetBlock('东京大学', 'ja', 'zh-hans')).toBe(false);
+  });
+});
+
+describe('isLikelyTargetBlock on short Latin fragments', () => {
+  it('does not translate product names and usernames on a Japanese page', () => {
+    expect(isLikelyTargetBlock('iPhone 16 Pro', 'ja', 'ja')).toBe(true);
+    expect(isLikelyTargetBlock('README.md', 'ja', 'ja')).toBe(true);
+    expect(isLikelyTargetBlock('minetake01', 'ja', 'ja')).toBe(true);
+  });
+
+  it('still translates English prose on a Japanese page', () => {
+    expect(isLikelyTargetBlock('This is the first English comment about failover.', 'ja', 'ja')).toBe(false);
+    expect(isLikelyTargetBlock('How regional failover works', 'ja', 'ja')).toBe(false);
+  });
+});
+
+describe('isLikelyTargetBlock with kana inside foreign prose', () => {
+  it('translates English prose that mentions a katakana word', () => {
+    expect(
+      isLikelyTargetBlock(
+        'The word ラーメン refers to a noodle dish that became popular across the world in the last few decades.',
+        'ja',
+        'en',
+      ),
+    ).toBe(false);
+  });
+
+  it('keeps a Japanese sentence that contains a single kanji compound', () => {
+    expect(isLikelyTargetBlock('東京駅まで歩いて五分です。', 'ja', 'ja')).toBe(true);
   });
 });
 
@@ -59,5 +120,9 @@ describe('blockSourceLang', () => {
   it('omits the source for Latin text on a non-Latin page', () => {
     expect(blockSourceLang('Hello world', 'ja')).toBeUndefined();
     expect(blockSourceLang('Hello world', 'en')).toBe('en');
+  });
+
+  it('reports a Japanese page for kanji-only text on that page', () => {
+    expect(blockSourceLang('東京都渋谷区', 'ja')).toBe('ja');
   });
 });

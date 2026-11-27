@@ -74,50 +74,100 @@ export function languageLabel(code: string): string {
   return LANGUAGES.find((language) => language.code === code)?.label ?? code;
 }
 
-const KANA = /[\u3040-\u30ff]/u;
-const HANGUL = /[\uac00-\ud7af]/u;
-const HAN = /[\u4e00-\u9fff]/u;
-const CYRILLIC = /[\u0400-\u04ff]/u;
-const ARABIC = /[\u0600-\u06ff]/u;
-const HEBREW = /[\u0590-\u05ff]/u;
-const THAI = /[\u0e00-\u0e7f]/u;
-const DEVANAGARI = /[\u0900-\u097f]/u;
-const LATIN = /[A-Za-z]/u;
+const SCRIPT_PATTERNS = {
+  kana: /[\u3041-\u3096\u3099-\u309f\u30a1-\u30fa\u30fc-\u30ff]/gu,
+  han: /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/gu,
+  hangul: /[\u1100-\u11ff\u3130-\u318f\uac00-\ud7af]/gu,
+  cyrillic: /[\u0400-\u04ff]/gu,
+  arabic: /[\u0600-\u06ff\u0750-\u077f]/gu,
+  hebrew: /[\u0590-\u05ff]/gu,
+  thai: /[\u0e00-\u0e7f]/gu,
+  devanagari: /[\u0900-\u097f]/gu,
+} as const;
+
+type ScriptName = keyof typeof SCRIPT_PATTERNS;
+
+export interface ScriptCounts extends Record<ScriptName, number> {
+  letters: number;
+  latin: number;
+}
+
+function countMatches(text: string, pattern: RegExp): number {
+  return (text.match(pattern) ?? []).length;
+}
+
+export function countScripts(text: string): ScriptCounts {
+  const counts = {} as ScriptCounts;
+  for (const [name, pattern] of Object.entries(SCRIPT_PATTERNS) as Array<[ScriptName, RegExp]>) {
+    counts[name] = countMatches(text, pattern);
+  }
+  counts.letters = countMatches(text, /\p{L}/gu);
+  const nonLatin = (Object.keys(SCRIPT_PATTERNS) as ScriptName[])
+    .reduce((total, name) => total + counts[name], 0);
+  counts.latin = Math.max(0, counts.letters - nonLatin);
+  return counts;
+}
+
+/** Kana outweighs everything else on a page, even when the detector says Chinese. */
+const PAGE_KANA_RATIO = 0.03;
+const PAGE_KANA_MIN = 3;
+/** A block needs more kana than this share of its letters to count as Japanese prose. */
+const UNIT_KANA_RATIO = 0.08;
+const UNIT_KANA_MIN = 2;
+
+const SCRIPT_LANGUAGES: Record<Exclude<ScriptName, 'kana' | 'han' | 'hangul'>, string[]> = {
+  cyrillic: ['ru', 'uk', 'bg', 'sr', 'be'],
+  arabic: ['ar', 'fa', 'ur'],
+  hebrew: ['he'],
+  thai: ['th'],
+  devanagari: ['hi', 'mr', 'ne'],
+};
+
+const SCRIPT_ORDER: Array<Exclude<ScriptName, 'kana' | 'han' | 'hangul'>> = [
+  'thai', 'hebrew', 'arabic', 'devanagari', 'cyrillic',
+];
 
 export function detectScriptLanguage(text: string): string | undefined {
-  if (KANA.test(text)) return 'ja';
-  if (HANGUL.test(text)) return 'ko';
-  if (THAI.test(text)) return 'th';
-  if (HEBREW.test(text)) return 'he';
-  if (ARABIC.test(text)) return 'ar';
-  if (DEVANAGARI.test(text)) return 'hi';
-  if (CYRILLIC.test(text)) return 'ru';
-  if (HAN.test(text)) return 'zh-hans';
-  if (LATIN.test(text)) return 'en';
+  const counts = countScripts(text);
+  if (counts.kana > 0) return 'ja';
+  if (counts.hangul > 0) return 'ko';
+  for (const name of SCRIPT_ORDER) {
+    if (counts[name] > 0) return SCRIPT_LANGUAGES[name][0];
+  }
+  if (counts.han > 0) return 'zh-hans';
+  if (counts.latin > 0) return 'en';
   return undefined;
+}
+
+/**
+ * The page language is only a hint for blocks that the script cannot identify.
+ * Kana is decisive: a page with a meaningful amount of kana is Japanese even when
+ * the detector (or the lang attribute) says Chinese.
+ */
+export function refinePageLanguage(detected: string | undefined, sample: string): string {
+  const normalized = normalizeLanguage(detected) ?? '';
+  const counts = countScripts(sample);
+  if (counts.letters === 0) return normalized;
+  const kanaRatio = counts.kana / counts.letters;
+  if (counts.kana >= PAGE_KANA_MIN && kanaRatio >= PAGE_KANA_RATIO) return 'ja';
+  if (normalized) return normalized;
+  return detectScriptLanguage(sample) ?? '';
 }
 
 export function isProbablyTarget(text: string, target: string): boolean {
   const normalized = normalizeLanguage(target) ?? target;
-  const sample = text.slice(0, 2_000);
-  if (sample.trim() === '') return false;
-
+  const counts = countScripts(text);
+  if (counts.letters === 0) return false;
   if (normalized === 'ja') {
-    const kana = (sample.match(/[\u3040-\u30ff]/gu) ?? []).length;
-    const letters = (sample.match(/[\p{L}\p{N}]/gu) ?? []).length;
-    return letters > 0 && kana / letters >= 0.03;
+    return counts.kana >= PAGE_KANA_MIN && counts.kana / counts.letters >= PAGE_KANA_RATIO;
   }
-  if (normalized === 'ko') return HANGUL.test(sample);
+  if (normalized === 'ko') return counts.hangul > 0;
   if (normalized === 'zh-hans' || normalized === 'zh-hant') {
-    return HAN.test(sample) && !KANA.test(sample) && !HANGUL.test(sample);
+    return counts.han > 0 && counts.kana === 0 && counts.hangul === 0;
   }
-  if (normalized === 'ru' || normalized === 'uk' || normalized === 'bg' || normalized === 'sr' || normalized === 'be') {
-    return CYRILLIC.test(sample);
+  for (const name of SCRIPT_ORDER) {
+    if (counts[name] > 0) return SCRIPT_LANGUAGES[name].includes(normalized);
   }
-  if (normalized === 'ar' || normalized === 'fa' || normalized === 'ur') return ARABIC.test(sample);
-  if (normalized === 'he') return HEBREW.test(sample);
-  if (normalized === 'th') return THAI.test(sample);
-  if (normalized === 'hi' || normalized === 'mr' || normalized === 'ne') return DEVANAGARI.test(sample);
   return false;
 }
 
@@ -130,38 +180,68 @@ export function isLatinLanguage(language: string): boolean {
   return LATIN_SCRIPT_LANGUAGES.has(normalizeLanguage(language) ?? language);
 }
 
-export function isLikelyTargetBlock(text: string, target: string, pageLang?: string): boolean {
-  const normalized = normalizeLanguage(target) ?? target;
-  if (isProbablyTarget(text, normalized)) return true;
+/** Names, file names and user names are not prose; translating them only creates noise. */
+export function looksLikeProse(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed === '') return false;
+  if (/[.!?。！？:：]\s*$/u.test(trimmed)) return true;
+  const words = trimmed.split(/\s+/).filter((word) => /\p{L}/u.test(word));
+  return words.length >= 4;
+}
 
-  const script = detectScriptLanguage(text);
-  if (!script) return pageLang === normalized;
-  if (script === 'zh-hans') {
-    // Kanji-only text cannot be split into Japanese and Chinese by script.
-    if (pageLang === 'ja' || pageLang === 'zh-hans' || pageLang === 'zh-hant') {
-      return pageLang === normalized;
+/**
+ * Decides whether a block is already in the target language, using the block text
+ * first and the page language only where the script is ambiguous.
+ */
+export function isLikelyTargetBlock(text: string, target: string, pageLang?: string): boolean {
+  const targetLang = normalizeLanguage(target) ?? target;
+  const page = normalizeLanguage(pageLang) ?? '';
+  const counts = countScripts(text);
+  if (counts.letters === 0) return true;
+
+  if (counts.kana > 0) {
+    if (targetLang !== 'ja') return false;
+    return counts.kana >= UNIT_KANA_MIN && counts.kana / counts.letters >= UNIT_KANA_RATIO;
+  }
+  if (counts.hangul > 0) return targetLang === 'ko';
+
+  for (const name of SCRIPT_ORDER) {
+    if (counts[name] > 0) return SCRIPT_LANGUAGES[name].includes(targetLang);
+  }
+
+  if (counts.han > 0) {
+    if (page === 'ja') return targetLang === 'ja';
+    if (page === 'zh-hans' || page === 'zh-hant') {
+      return targetLang === 'zh-hans' || targetLang === 'zh-hant';
     }
-    return normalized === 'zh-hans' || normalized === 'zh-hant';
+    // Without a page hint, kanji-only text is far more often a name or a date than
+    // text that needs translating into Japanese or Chinese.
+    if (targetLang === 'ja' || targetLang === 'zh-hans' || targetLang === 'zh-hant') return true;
+    return false;
   }
-  if (script === 'en') {
-    // Latin script is shared by many languages. Translate when the page language
-    // differs from the target, otherwise treat the block as the target.
-    if (!isLatinLanguage(normalized)) return false;
-    if (!pageLang) return false;
-    if (isLatinLanguage(pageLang)) return pageLang === normalized;
-    return true;
+
+  if (counts.latin > 0) {
+    if (isLatinLanguage(targetLang)) return page === targetLang;
+    if (page === targetLang) return !looksLikeProse(text);
+    return false;
   }
-  return script === normalized;
+  return false;
 }
 
 export function blockSourceLang(text: string, pageLang?: string): string | undefined {
-  const script = detectScriptLanguage(text);
-  if (!script) return pageLang;
-  if (script === 'zh-hans') return pageLang === 'ja' ? 'ja' : script;
-  if (script === 'en') {
-    // Latin text can be any Western language; only trust the page language when
-    // it is Latin, otherwise let PLaMo detect the source.
-    return pageLang && isLatinLanguage(pageLang) ? pageLang : undefined;
+  const page = normalizeLanguage(pageLang) ?? '';
+  const counts = countScripts(text);
+  if (counts.kana > 0) return 'ja';
+  if (counts.hangul > 0) return 'ko';
+  for (const name of SCRIPT_ORDER) {
+    if (counts[name] > 0) return SCRIPT_LANGUAGES[name][0];
   }
-  return script;
+  if (counts.han > 0) {
+    if (page === 'ja') return 'ja';
+    if (page === 'zh-hant') return 'zh-hant';
+    return 'zh-hans';
+  }
+  // Latin text can be any Western language; only trust the page language when it is Latin.
+  if (counts.latin > 0) return isLatinLanguage(page) ? page : undefined;
+  return undefined;
 }
