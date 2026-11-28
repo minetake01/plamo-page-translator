@@ -94,5 +94,7 @@ export interface Status {
   state: 'idle' | 'translating' | 'done' | 'error' | 'already-target';
   translated: number;
   total: number;
+  /** Units the last pass could not translate; a retry can attempt exactly these again. */
+  failed: number;
   message?: string;
 }

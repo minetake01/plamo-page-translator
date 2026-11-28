@@ -56,5 +56,20 @@ button.link { border: 0; background: transparent; color: #2563eb; padding: 0; }
 .segments label:has(input:checked) { background: #e11d48; color: #fff; font-weight: 600; }
 .segments label:has(input:disabled) { opacity: 0.55; cursor: default; }
 .segments input:focus-visible + span { outline: 2px solid #2563eb; outline-offset: 2px; border-radius: 4px; }
-.status { margin: 0; padding: 8px; border-radius: 7px; background: #eef2f7; color: #334155; font-size: 12px; }
+.status-row { display: flex; align-items: flex-start; gap: 6px; }
+.status { flex: 1; margin: 0; padding: 8px; border-radius: 7px; background: #eef2f7; color: #334155; font-size: 12px; }
+.retry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  color: #991b1b;
+  background: #fee2e2;
+  border-color: #fecaca;
+}
+.retry:hover { background: #fecaca; }
+.retry[hidden] { display: none; }
 footer { display: flex; justify-content: space-between; align-items: center; margin-top: 12px; border-top: 1px solid #e2e8f0; padding-top: 8px; }

@@ -33,7 +33,7 @@ import type {
 } from '../lib/types';
 
 let settings: Settings | undefined;
-let status: Status = { state: 'idle', translated: 0, total: 0 };
+let status: Status = { state: 'idle', translated: 0, total: 0, failed: 0 };
 let profile: SiteProfile | null = null;
 let pageLang = '';
 let failedUnits = 0;
@@ -66,8 +66,16 @@ function currentUrl(): string {
   return url.href;
 }
 
-function setStatus(next: Status): void {
-  status = next;
+/** Everything but the failure count, which always follows `failedUnits`. */
+type StatusUpdate = Omit<Status, 'failed'>;
+
+/**
+ * `failedUnits` is the only record of what a retry would attempt again, so the status takes its
+ * count from there instead of from each call site: a site that passed its own count could offer
+ * a retry for work the page no longer has.
+ */
+function setStatus(next: StatusUpdate): void {
+  status = { ...next, failed: failedUnits };
   if (settings?.testMode) {
     document.documentElement.dataset.plamoState = next.state;
     document.documentElement.dataset.plamoStats = JSON.stringify({
@@ -332,7 +340,7 @@ function declaresTargetLanguage(): boolean {
  * in the source until the user asks for it, so browsing in your own language does not
  * translate the foreign text a page quotes. An explicit site policy still wins.
  */
-function blockedStatus(current: Settings): Status | undefined {
+function blockedStatus(current: Settings): StatusUpdate | undefined {
   const policy = sitePolicyFor(current, location.origin);
   if (policy === 'never') {
     return { state: 'idle', translated: 0, total: 0, message: 'このサイトは翻訳しない設定です' };
@@ -406,6 +414,16 @@ function restoreAll(): void {
 
 function translateNow(): void {
   mode = 'manual';
+  void start(true);
+}
+
+/**
+ * Runs the pass again for the units it left behind. A translated unit is marked as ours and is
+ * never collected again, so the same pass retries exactly the failures: nothing is requested
+ * twice and no page decision changes.
+ */
+function retryFailed(): void {
+  if (mode === 'source' || failedUnits === 0) return;
   void start(true);
 }
 
@@ -1018,6 +1036,10 @@ browser.runtime.onMessage.addListener((message: ContentMessage) => {
   }
   if (message?.type === 'ui:translate') {
     translateNow();
+    return Promise.resolve({ ok: true });
+  }
+  if (message?.type === 'ui:retry') {
+    retryFailed();
     return Promise.resolve({ ok: true });
   }
   if (message?.type === 'ui:restore') {

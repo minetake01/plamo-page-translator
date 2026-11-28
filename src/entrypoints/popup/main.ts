@@ -15,6 +15,7 @@ const $ = <T extends HTMLElement>(selector: string): T => {
 
 const target = $<HTMLSelectElement>('#target');
 const status = $<HTMLParagraphElement>('#status');
+const retry = $<HTMLButtonElement>('#retry');
 const badge = $<HTMLSpanElement>('#badge');
 const serverStatus = $<HTMLParagraphElement>('#server-status');
 const policyField = $<HTMLFieldSetElement>('#site-policy');
@@ -64,6 +65,9 @@ function renderStatus(next: Status): void {
   badge.dataset.state = next.state;
   badge.textContent = badgeLabel(next);
   status.textContent = next.message ?? statusLabel(next);
+  // The count is what names the units a retry would attempt again, so the offer follows the
+  // count and not the message, and stays away while those units are already being retried.
+  retry.hidden = next.failed === 0 || next.state === 'translating';
 }
 
 async function save(): Promise<void> {
@@ -79,7 +83,7 @@ async function refreshStatus(): Promise<void> {
     const next = await browser.tabs.sendMessage(tabId, { type: 'ui:status' }, { frameId: 0 }) as Status;
     renderStatus(next);
   } catch {
-    renderStatus({ state: 'idle', translated: 0, total: 0, message: 'このページでは利用できません' });
+    renderStatus({ state: 'idle', translated: 0, total: 0, failed: 0, message: 'このページでは利用できません' });
   }
 }
 
@@ -96,7 +100,7 @@ async function sendToTab(message: { type: string }, frameId?: number): Promise<b
     refreshSoon();
     return true;
   } catch {
-    renderStatus({ state: 'idle', translated: 0, total: 0, message: 'このページでは利用できません' });
+    renderStatus({ state: 'idle', translated: 0, total: 0, failed: 0, message: 'このページでは利用できません' });
     return false;
   }
 }
@@ -145,6 +149,7 @@ target.addEventListener('change', async () => {
 
 document.querySelector('#translate')?.addEventListener('click', () => { void sendToTab({ type: 'ui:translate' }); });
 document.querySelector('#restore')?.addEventListener('click', () => { void sendToTab({ type: 'ui:restore' }); });
+retry.addEventListener('click', () => { void sendToTab({ type: 'ui:retry' }); });
 document.querySelector('#preview-page')?.addEventListener('click', () => {
   // The overlay lives on the page; close the popup so it is not in the way.
   void sendToTab({ type: 'ui:preview' }, 0).then((shown) => { if (shown) window.close(); });
