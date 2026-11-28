@@ -178,6 +178,70 @@ describe('findTranslatableUnits', () => {
       'Runs code in a private workspace.',
     ]);
   });
+
+  it('splits block children inside a display:contents custom element into separate units', () => {
+    const found = texts(`
+      <div role="main">
+        <div class="page-content">
+          <ms-docs-ast-node style="display:contents">
+            <h1>Rate limits</h1>
+            <p>Rate limits regulate requests.</p>
+            <ul><li>Requests per minute</li><li>Tokens per minute</li></ul>
+          </ms-docs-ast-node>
+        </div>
+      </div>`);
+    expect(found).toEqual([
+      'Rate limits',
+      'Rate limits regulate requests.',
+      'Requests per minute',
+      'Tokens per minute',
+    ]);
+  });
+
+  it('splits block children inside an inline custom element into separate units', () => {
+    const found = texts(`
+      <div role="main">
+        <custom-ast-node>
+          <h2>Usage tiers</h2>
+          <p>Rate limits are tied to your tier.</p>
+        </custom-ast-node>
+      </div>`);
+    expect(found).toEqual([
+      'Usage tiers',
+      'Rate limits are tied to your tier.',
+    ]);
+  });
+
+  it('keeps an inline display:contents span inside the surrounding sentence run', () => {
+    document.body.innerHTML = '<main><p>Hello <span style="display:contents">world</span>!</p></main>';
+    const units = findTranslatableUnits(document);
+    expect(units).toHaveLength(1);
+    expect(units[0]?.text).toBe('Hello world!');
+  });
+
+  it('translates tab panel content inside uncontained-tabs while skipping the tablist', () => {
+    const found = texts(`
+      <main>
+        <ms-docs-tabs class="uncontained-tabs">
+          <div role="tablist">
+            <div role="tab">Tier 1</div>
+            <div role="tab">Tier 2</div>
+          </div>
+          <div class="uncontained-tabs-content">
+            <table>
+              <tr><th>Model</th><th>Batch enqueued tokens</th></tr>
+              <tr><td>Gemini</td><td>5,000,000</td></tr>
+            </table>
+            <p>Batch requests follow separate limits.</p>
+          </div>
+        </ms-docs-tabs>
+      </main>`);
+    expect(found).toContain('Model');
+    expect(found).toContain('Batch enqueued tokens');
+    expect(found).toContain('Batch requests follow separate limits.');
+    expect(found).not.toContain('Tier 1');
+    expect(found).not.toContain('Tier 2');
+  });
 });
 
 describe('table columns', () => {
@@ -460,6 +524,43 @@ describe('collectPreviewRegions', () => {
     const regions = partitionRegions(document, buildRuleIndex(document, []));
     expect(regions).toHaveLength(1);
     expect(regions[0]?.tag).toBe('main');
+  });
+
+  it('keeps a prose container whole across a 0x0 boxless custom element while surfacing chrome', () => {
+    const paragraphs = Array.from({ length: 7 }, (_, idx) => `<p>Paragraph ${idx + 1} with enough prose.</p>`).join('');
+    document.body.innerHTML = `
+      <div role="main">
+        <div class="breadcrumbs"><a href="/">Docs</a> / <span>Rate limits</span></div>
+        <div class="page-content">
+          <ms-docs-ast-node style="display:contents"><h1>Rate limits</h1>${paragraphs}</ms-docs-ast-node>
+          <div class="related-links"><a href="/forum">Forum</a> <a href="/chat">Chat</a></div>
+        </div>
+      </div>`;
+    const rect = (width: number, height: number): DOMRect => ({
+      x: 0, y: 0, left: 0, top: 0, right: width, bottom: height, width, height, toJSON: () => ({}),
+    });
+    const originalBodyRect = document.body.getBoundingClientRect;
+    document.body.getBoundingClientRect = () => rect(1200, 900);
+    try {
+      for (const el of Array.from(document.querySelectorAll('h1, p, a, span'))) {
+        el.getBoundingClientRect = () => rect(615, 24);
+      }
+      document.querySelector('[role="main"]')!.getBoundingClientRect = () => rect(795, 2100);
+      document.querySelector('.page-content')!.getBoundingClientRect = () => rect(615, 2000);
+      document.querySelector('.breadcrumbs')!.getBoundingClientRect = () => rect(615, 24);
+      document.querySelector('.related-links')!.getBoundingClientRect = () => rect(615, 40);
+      document.querySelector('ms-docs-ast-node')!.getBoundingClientRect = () => rect(0, 0);
+
+      const regions = collectPreviewRegions(document, buildRuleIndex(document, []));
+      expect(regions.map((region) => [region.tag, region.action, region.level])).toEqual([
+        ['div', 'skip', 0],
+        ['div', 'translate', 0],
+        ['div', 'skip', 1],
+      ]);
+      expect(regions[1]?.text).toContain('Rate limits');
+    } finally {
+      document.body.getBoundingClientRect = originalBodyRect;
+    }
   });
 });
 

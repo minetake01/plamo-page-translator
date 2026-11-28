@@ -48,7 +48,7 @@ const LAYOUT_UI_TOKENS = new Set([
   'breadcrumb', 'breadcrumbs', 'pagination', 'paginate', 'pager',
   'toc', 'table-of-contents', 'cookie', 'consent', 'advert', 'ad', 'ads',
   'sponsor', 'sponsored', 'promo', 'related', 'recommended', 'recommend',
-  'sidebar', 'share', 'sharing', 'social', 'toolbar', 'tabs', 'tablist',
+  'sidebar', 'share', 'sharing', 'social', 'toolbar', 'tablist',
   'menu', 'nav', 'navigation',
 ]);
 
@@ -75,11 +75,13 @@ function getComputedStyleSafe(element: Element): CSSStyleDeclaration | null {
   }
 }
 
+const BLOCK_DISPLAY = /^(block|list-item|table|table-row-group|table-header-group|table-footer-group|table-row|table-cell|table-caption|flow-root|flex|grid)$/;
+
 export function isBlockElement(element: Element): boolean {
   if (BLOCK_TAGS.has(element.localName)) return true;
   const style = getComputedStyleSafe(element);
   if (!style) return false;
-  return /^(block|list-item|table-cell|table-caption|flow-root|flex|grid)$/.test(style.display);
+  return BLOCK_DISPLAY.test(style.display);
 }
 
 /** An element whose subtree must not be translated. */
@@ -112,11 +114,35 @@ function nameTokens(element: Element): string[] {
 }
 
 const readableTexts = new WeakMap<Element, { generation: number; text: string }>();
+const blockDescendants = new WeakMap<Element, { generation: number; value: boolean }>();
 /** Scan passes reuse the measured text; the DOM changes between passes. */
 let readableGeneration = 0;
 
 function resetReadableLengths(): void {
   readableGeneration += 1;
+}
+
+/** Whether `element` contains a visible block descendant inside an inline or `display: contents` wrapper. */
+function hasBlockDescendant(element: Element): boolean {
+  const cached = blockDescendants.get(element);
+  if (cached && cached.generation === readableGeneration) return cached.value;
+  let found = false;
+  for (const child of Array.from(element.children)) {
+    if (child.hasAttribute('hidden')) continue;
+    const style = getComputedStyleSafe(child);
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+    if (isBlockElement(child)) {
+      found = true;
+      break;
+    }
+    if (PROTECTED_TAGS.has(child.localName)) continue;
+    if (hasBlockDescendant(child)) {
+      found = true;
+      break;
+    }
+  }
+  blockDescendants.set(element, { generation: readableGeneration, value: found });
+  return found;
 }
 
 /** Visible readable text (excluding protected tags like `<script>`, `<style>`, `<code>`), used for density and chrome detection. */
@@ -426,7 +452,7 @@ function visit(element: Element, index: RuleIndex, units: TextUnit[], isOwn: (no
     }
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
     const childElement = child as Element;
-    if (isBlockElement(childElement)) {
+    if (isBlockElement(childElement) || hasBlockDescendant(childElement)) {
       flush();
       visit(childElement, index, units, isOwn);
       continue;
@@ -577,13 +603,21 @@ function hasLayoutMetrics(document: Document): boolean {
   return Boolean(rect && (rect.width > 0 || rect.height > 0));
 }
 
+/** Inline or `display: contents` wrappers around block elements generate no box of their own. */
+function isBoxlessWrapper(element: Element): boolean {
+  const style = getComputedStyleSafe(element);
+  if (style?.display === 'contents') return true;
+  return (!style || style.display === 'inline' || style.display === '')
+    && !BLOCK_TAGS.has(element.localName)
+    && hasBlockDescendant(element);
+}
+
 function isInvisibleBox(element: Element, hasLayout: boolean): boolean {
   if (!hasLayout) return false;
   const style = getComputedStyleSafe(element);
-  if (style) {
-    if (style.display === 'contents') return false;
-    if (style.opacity === '0') return true;
-  }
+  if (style?.display === 'contents') return false;
+  if (style?.opacity === '0') return true;
+  if (isBoxlessWrapper(element)) return false;
   const rect = getRectSafe(element);
   return !rect || rect.width <= 2 || rect.height <= 2;
 }
@@ -592,12 +626,10 @@ function isBlockLayout(element: Element): boolean {
   const style = getComputedStyleSafe(element);
   if (style) {
     if (style.display === 'contents') return true;
-    if (/^inline/.test(style.display)) return false;
-    if (/^(block|list-item|table|table-row-group|table-header-group|table-footer-group|table-row|table-cell|table-caption|flow-root|flex|grid)$/.test(style.display)) {
-      return true;
-    }
+    if (/^inline/.test(style.display)) return hasBlockDescendant(element);
+    if (BLOCK_DISPLAY.test(style.display)) return true;
   }
-  return BLOCK_TAGS.has(element.localName);
+  return BLOCK_TAGS.has(element.localName) || hasBlockDescendant(element);
 }
 
 function meaningfulChildren(element: Element, hasLayout: boolean): Element[] {
@@ -606,6 +638,25 @@ function meaningfulChildren(element: Element, hasLayout: boolean): Element[] {
     if (isExcludedElement(child) || isInvisibleBox(child, hasLayout)) continue;
     if (readableTextLength(child) === 0) continue;
     children.push(child);
+  }
+  return children;
+}
+
+/** Semantic children with transparent boxless wrappers flattened for region partitioning. */
+function layoutChildren(element: Element, hasLayout: boolean, index?: RuleIndex): Element[] {
+  const children: Element[] = [];
+  for (const child of meaningfulChildren(element, hasLayout)) {
+    if (
+      isBoxlessWrapper(child) &&
+      !hasOwnText(child) &&
+      !index?.rules.has(child) &&
+      !isLayoutSkip(child) &&
+      !isStructuralTranslate(child)
+    ) {
+      children.push(...layoutChildren(child, hasLayout, index));
+    } else {
+      children.push(child);
+    }
   }
   return children;
 }
@@ -1036,8 +1087,8 @@ function isInteractiveForm(element: Element): boolean {
   return Boolean(element.querySelector('input:not([type="hidden"]):not([type="submit"]), select, textarea'));
 }
 
-function isProseContainer(element: Element, hasLayout: boolean): boolean {
-  const kids = meaningfulChildren(element, hasLayout);
+function isProseContainer(element: Element, hasLayout: boolean, index?: RuleIndex): boolean {
+  const kids = layoutChildren(element, hasLayout, index);
   if (kids.length === 0) return true;
   const total = Math.max(1, readableTextLength(element));
   let proseCount = 0;
@@ -1291,10 +1342,9 @@ function partitionRegionEntries(document: Document, index: RuleIndex, limit: num
       return [...(entry ? [entry] : []), ...collectRuleExceptions(element, 'skip')];
     }
 
-    // 3. display: contents introduces no box of its own.
-    const style = getComputedStyleSafe(element);
-    if (style && style.display === 'contents') {
-      return meaningfulChildren(element, hasLayout).flatMap((child) => collect(child, branchDepth));
+    // 3. Boxless wrappers (`display: contents` or inline wrappers around blocks) introduce no box of their own.
+    if (isBoxlessWrapper(element) && !hasOwnText(element)) {
+      return layoutChildren(element, hasLayout, index).flatMap((child) => collect(child, branchDepth));
     }
 
     // 4. Repeated structure (table columns or card/list shared parts) + non-matching siblings in DOM order.
@@ -1329,7 +1379,7 @@ function partitionRegionEntries(document: Document, index: RuleIndex, limit: num
       return out;
     }
 
-    const kids = meaningfulChildren(element, hasLayout);
+    const kids = layoutChildren(element, hasLayout, index);
     const own = hasOwnText(element);
 
     // 5. Single-child transparent block wrapper -> unwrap without deepening layout branch count,
@@ -1351,7 +1401,7 @@ function partitionRegionEntries(document: Document, index: RuleIndex, limit: num
     }
 
     // 7. Split only on semantic/layout/heterogeneity boundaries, never exploding prose.
-    const prose = isProseContainer(element, hasLayout);
+    const prose = isProseContainer(element, hasLayout, index);
     const proseLeaves = kids.filter((child) => PROSE_CHILD_TAGS.has(child.localName)).length;
     if (prose && proseLeaves > 6) {
       const action = effectiveAction(element, index);
@@ -1399,7 +1449,7 @@ function partitionRegionEntries(document: Document, index: RuleIndex, limit: num
     return [...(entry ? [entry] : []), ...collectRuleExceptions(element, action)];
   };
 
-  for (const child of meaningfulChildren(document.body, hasLayout)) {
+  for (const child of layoutChildren(document.body, hasLayout, index)) {
     entries.push(...collect(child, 0));
     if (entries.length >= limit) break;
   }
