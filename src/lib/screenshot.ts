@@ -26,6 +26,10 @@ export function visibleBoxesInViewport(boxes: Box[], viewport: ViewportSize): Bo
   return visible;
 }
 
+export function hasVisibleRegionBoxes(regions: RegionInfo[], viewport: ViewportSize): boolean {
+  return regions.some((region) => visibleBoxesInViewport(region.boxes, viewport).length > 0);
+}
+
 function uint8ToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
   let binary = '';

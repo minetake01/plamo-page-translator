@@ -133,6 +133,45 @@ const SCRIPT_ORDER: Array<Exclude<ScriptName, 'kana' | 'han' | 'hangul'>> = [
   'thai', 'hebrew', 'arabic', 'devanagari', 'cyrillic',
 ];
 
+export function unambiguousScriptLanguage(text: string): string | undefined {
+  const counts = countScripts(text);
+  if (counts.letters === 0) return undefined;
+  if (counts.kana >= PAGE_KANA_MIN && counts.kana / counts.letters >= PAGE_KANA_RATIO) return 'ja';
+  if (counts.hangul >= 3 && counts.hangul / counts.letters >= 0.3) return 'ko';
+  if (counts.thai >= 3 && counts.thai / counts.letters >= 0.3) return 'th';
+  if (counts.hebrew >= 3 && counts.hebrew / counts.letters >= 0.3) return 'he';
+  return undefined;
+}
+
+export function candidateLanguagesForText(text: string): ReadonlyArray<{ code: string; label: string }> {
+  const counts = countScripts(text);
+  if (counts.letters === 0) return LANGUAGES;
+  const explicitLatin = countMatches(text, /\p{Script=Latin}/gu);
+  const modeledNonLatin = (Object.keys(SCRIPT_PATTERNS) as ScriptName[])
+    .reduce((total, name) => total + counts[name], 0);
+  if (modeledNonLatin + explicitLatin < counts.letters) {
+    return LANGUAGES;
+  }
+  const candidates = new Set<string>();
+  if (counts.kana > 0) candidates.add('ja');
+  if (counts.hangul > 0) candidates.add('ko');
+  if (counts.han > 0) {
+    candidates.add('ja');
+    candidates.add('zh-hans');
+    candidates.add('zh-hant');
+  }
+  for (const name of SCRIPT_ORDER) {
+    if (counts[name] > 0) {
+      for (const code of SCRIPT_LANGUAGES[name]) candidates.add(code);
+    }
+  }
+  if (explicitLatin > 0) {
+    for (const code of LATIN_SCRIPT_LANGUAGES) candidates.add(code);
+  }
+  const filtered = LANGUAGES.filter((language) => candidates.has(language.code));
+  return filtered.length >= 2 ? filtered : LANGUAGES;
+}
+
 export function detectScriptLanguage(text: string): string | undefined {
   const counts = countScripts(text);
   if (counts.kana > 0) return 'ja';

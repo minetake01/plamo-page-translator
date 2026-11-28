@@ -95,25 +95,72 @@ export interface ProfileQuery {
   viewport: ViewportClass;
 }
 
-export function bestProfile(profiles: SiteProfile[], query: ProfileQuery): SiteProfile | undefined {
-  // A profile learned on one kind of page (a list, a search result) must not be applied
-  // to another kind on the same origin.
-  const candidates = profiles.filter(
-    (profile) =>
-      profile.origin === query.origin &&
-      profile.viewportClass === query.viewport &&
-      profile.pathPattern === query.path,
+export interface ProfileMatchResult {
+  exact: SiteProfile | null;
+  fallbacks: SiteProfile[];
+}
+
+export function parentPathPattern(path: string): string {
+  const segments = path.split('/').filter(Boolean);
+  if (segments.length === 0) return '/';
+  if (segments.length === 1) return '/*';
+  return `/${[...segments.slice(0, -1), '*'].join('/')}`;
+}
+
+export function matchProfiles(profiles: SiteProfile[], query: ProfileQuery): ProfileMatchResult {
+  const sameScope = profiles.filter(
+    (profile) => profile.origin === query.origin && profile.viewportClass === query.viewport,
   );
-  const exact = candidates.find((profile) => profile.skeletonHash === query.hash);
-  if (exact) return exact;
-  let best: SiteProfile | undefined;
-  let score = 0;
-  for (const candidate of candidates) {
+  // Tier 1: same pathPattern (exact hash first, then cosine >= 0.82).
+  const samePath = sameScope.filter((profile) => profile.pathPattern === query.path);
+  const exactHashSamePath = samePath.find((profile) => profile.skeletonHash === query.hash);
+  if (exactHashSamePath) return { exact: exactHashSamePath, fallbacks: [] };
+
+  let bestSamePath: SiteProfile | undefined;
+  let bestSamePathScore = 0;
+  for (const candidate of samePath) {
     const value = cosine(candidate.features, query.features);
-    if (value > score) {
-      score = value;
-      best = candidate;
+    if (value > bestSamePathScore) {
+      bestSamePathScore = value;
+      bestSamePath = candidate;
     }
   }
-  return score >= 0.82 ? best : undefined;
+  if (bestSamePath && bestSamePathScore >= 0.82) {
+    return { exact: bestSamePath, fallbacks: [] };
+  }
+
+  // Fallback tiers (verified by DOM rule resolution rate on the caller side):
+  // Tier 2: identical DOM skeleton hash on another path in the same origin & viewport.
+  // Tier 3: sibling path under the same parent directory with high structural similarity (>= 0.92) and rules.
+  const fallbacks: SiteProfile[] = [];
+  const seen = new Set<string>();
+  for (const candidate of sameScope) {
+    if (candidate.skeletonHash === query.hash && !seen.has(candidate.id)) {
+      fallbacks.push(candidate);
+      seen.add(candidate.id);
+      if (fallbacks.length >= 3) return { exact: null, fallbacks };
+    }
+  }
+
+  const queryParent = parentPathPattern(query.path);
+  const scoredSiblings = sameScope
+    .filter((candidate) =>
+      !seen.has(candidate.id) &&
+      candidate.regions.length > 0 &&
+      parentPathPattern(candidate.pathPattern) === queryParent,
+    )
+    .map((candidate) => ({ candidate, score: cosine(candidate.features, query.features) }))
+    .filter((entry) => entry.score >= 0.92)
+    .sort((a, b) => b.score - a.score);
+
+  for (const { candidate } of scoredSiblings) {
+    fallbacks.push(candidate);
+    if (fallbacks.length >= 3) break;
+  }
+
+  return { exact: null, fallbacks };
+}
+
+export function bestProfile(profiles: SiteProfile[], query: ProfileQuery): SiteProfile | undefined {
+  return matchProfiles(profiles, query).exact ?? undefined;
 }

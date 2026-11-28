@@ -32,12 +32,21 @@ const server = createServer(async (request, response) => {
     const answers = {};
     for (const [id, question] of Object.entries(body.questions ?? {})) {
       const text = question?.instructions ?? '';
-      answers[id] = {
-        type: 'choice',
-        choice: /<(main|article|section|h[1-6]|p)>/.test(text) ? 'translate' : 'skip',
-        confidence: 0.95,
-        probabilities: {},
-      };
+      const isTranslate = /<(main|article|section|h[1-6]|p)>/.test(text);
+      if (question?.type === 'noul') {
+        answers[id] = {
+          type: 'noul',
+          noul: isTranslate ? 0.95 : 0.05,
+          confidence: 0.95,
+        };
+      } else {
+        answers[id] = {
+          type: 'choice',
+          choice: isTranslate ? 'translate' : 'skip',
+          confidence: 0.95,
+          probabilities: {},
+        };
+      }
     }
     response.writeHead(200, { 'content-type': 'application/json' });
     response.end(JSON.stringify({ answers, usage: { total_input_tokens: 100, total_output_tokens: 0 } }));

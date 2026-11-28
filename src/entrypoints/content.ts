@@ -15,6 +15,7 @@ import {
   pageScope,
   pickerScopes,
   resolveTarget,
+  ruleResolutionRate,
   stableSelector,
   targetKey,
   type PageContext,
@@ -23,8 +24,15 @@ import {
 } from '../lib/dom';
 import { applyMarkdown, restoreMarkdown, serializeInline, type MarkdownState } from '../lib/markdown';
 import { send } from '../lib/messages';
-import { blockSourceLang, isLikelyTargetBlock, normalizeLanguage, refinePageLanguage, sameLanguage } from '../lib/languages';
-import { pathPattern, skeletonSignature, viewportClass, type Signature } from '../lib/profile';
+import {
+  blockSourceLang,
+  isLikelyTargetBlock,
+  normalizeLanguage,
+  refinePageLanguage,
+  sameLanguage,
+  unambiguousScriptLanguage,
+} from '../lib/languages';
+import { pathPattern, skeletonSignature, viewportClass, type ProfileMatchResult, type Signature } from '../lib/profile';
 import { shouldAutoTranslate, sitePolicyFor, STORAGE_KEY } from '../lib/settings';
 import type {
   RegionAction,
@@ -197,12 +205,22 @@ async function ensurePageLanguage(): Promise<string> {
   const sample = sampleText();
   if (sample === '') return '';
   let detected = await send<{ lang?: string; reliable: boolean }>({ type: 'lang:detect', text: sample });
-  if ((!detected.lang || !detected.reliable) && settings?.geminiEnabled && settings.geminiApiKey) {
-    try {
-      const gemini = await send<{ lang?: string; confidence: number }>({ type: 'gemini:detect', text: sample });
-      if (gemini.lang && gemini.confidence >= 0.65) detected = { lang: gemini.lang, reliable: true };
-    } catch {
-      // Keep the local detection.
+  if (!detected.lang || !detected.reliable) {
+    const scriptLang = unambiguousScriptLanguage(sample);
+    if (
+      scriptLang &&
+      (!detected.lang ||
+        detected.lang === scriptLang ||
+        (scriptLang === 'ja' && (detected.lang === 'zh-hans' || detected.lang === 'zh-hant')))
+    ) {
+      detected = { lang: scriptLang, reliable: true };
+    } else if (settings?.geminiEnabled && settings.geminiApiKey) {
+      try {
+        const gemini = await send<{ lang?: string; confidence: number }>({ type: 'gemini:detect', text: sample });
+        if (gemini.lang && gemini.confidence >= 0.65) detected = { lang: gemini.lang, reliable: true };
+      } catch {
+        // Keep the local detection.
+      }
     }
   }
   pageLang = refinePageLanguage(detected.lang, sample);
@@ -213,9 +231,9 @@ function targetLanguage(): string {
   return normalizeLanguage(settings?.targetLang) ?? settings?.targetLang ?? 'ja';
 }
 
-function matchProfile(signature: Signature): Promise<SiteProfile | null> {
-  if (profile) return Promise.resolve(profile);
-  return send<SiteProfile | null>({
+async function matchProfile(signature: Signature): Promise<SiteProfile | null> {
+  if (profile) return profile;
+  const result = await send<ProfileMatchResult>({
     type: 'profile:match',
     query: {
       origin: location.origin,
@@ -224,10 +242,19 @@ function matchProfile(signature: Signature): Promise<SiteProfile | null> {
       features: signature.features,
       viewport: viewportClass(),
     },
-  }).then((match) => {
-    profile = match;
-    return match;
   });
+  if (result.exact) {
+    profile = result.exact;
+    return profile;
+  }
+  for (const candidate of result.fallbacks) {
+    if (ruleResolutionRate(document, candidate.regions) >= 0.7) {
+      profile = candidate;
+      void send({ type: 'profile:hit', profileId: candidate.id }).catch(() => undefined);
+      return profile;
+    }
+  }
+  return null;
 }
 
 async function classifyWithGemini(regions: RegionInfo[]): Promise<{ regions: RegionInfo[]; answered: Set<string> }> {
@@ -264,11 +291,10 @@ async function learnProfile(signature: Signature = skeletonSignature(document)):
     const regions = collectRegions(document, buildRuleIndex(document, []));
     const decided = await classifyWithGemini(regions);
     rules = decided.regions
-      .filter((region) => decided.answered.has(region.id) && region.action !== 'descend')
+      .filter((region) => decided.answered.has(region.id))
       .map((region) => ({
         target: region.target,
-        // labels_only is not rendered yet; skipping is safer than changing a tab bar.
-        action: region.action === 'labels_only' ? 'skip' : region.action,
+        action: region.action === 'translate' ? 'translate' : 'skip',
         source: 'gemini' as const,
         confidence: region.confidence,
         scope: 'profile' as const,

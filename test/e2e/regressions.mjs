@@ -50,6 +50,9 @@ const server = createServer(async (request, response) => {
     const answers = Object.fromEntries(Object.entries(body.questions ?? {}).map(([id, question]) => {
       const text = question.instructions ?? '';
       const skip = text.includes('column 1 of') || text.includes('span.stamp');
+      if (question?.type === 'noul') {
+        return [id, { type: 'noul', noul: skip ? 0.05 : 0.95, confidence: 0.95 }];
+      }
       return [id, { type: 'choice', choice: skip ? 'skip' : 'translate', confidence: 0.95, probabilities: {} }];
     }));
     response.writeHead(200, { 'content-type': 'application/json' });

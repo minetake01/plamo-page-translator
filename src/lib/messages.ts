@@ -31,6 +31,7 @@ export type Message =
       type: 'profile:save';
       profile: Omit<SiteProfile, 'id' | 'createdAt' | 'updatedAt' | 'hits'>;
     }
+  | { type: 'profile:hit'; profileId: string }
   | { type: 'profile:saveRule'; profileId: string; rule: RegionRule }
   | { type: 'profile:clear' }
   | { type: 'cache:clear' };

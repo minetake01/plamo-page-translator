@@ -1,11 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import {
   blockSourceLang,
+  candidateLanguagesForText,
   isLikelyTargetBlock,
   isProbablyTarget,
+  LANGUAGES,
   normalizeLanguage,
   refinePageLanguage,
   sameLanguage,
+  unambiguousScriptLanguage,
 } from './languages';
 
 describe('normalizeLanguage', () => {
@@ -149,5 +152,34 @@ describe('blockSourceLang', () => {
 
   it('reports a Japanese page for kanji-only text on that page', () => {
     expect(blockSourceLang('東京都渋谷区', 'ja')).toBe('ja');
+  });
+});
+
+describe('unambiguousScriptLanguage', () => {
+  it('identifies kana, hangul, thai, and hebrew locally without guessing multi-language scripts', () => {
+    expect(unambiguousScriptLanguage('これは日本語の文章です。')).toBe('ja');
+    expect(unambiguousScriptLanguage('이것은 한국어 문장입니다.')).toBe('ko');
+    expect(unambiguousScriptLanguage('นี่คือประโยคภาษาไทย')).toBe('th');
+    expect(unambiguousScriptLanguage('זה משפט בעברית')).toBe('he');
+    expect(unambiguousScriptLanguage('This is an English sentence.')).toBeUndefined();
+    expect(unambiguousScriptLanguage('東京都渋谷区')).toBeUndefined();
+    expect(unambiguousScriptLanguage('Привет мир')).toBeUndefined();
+  });
+});
+
+describe('candidateLanguagesForText', () => {
+  it('narrows candidates by script and falls back to all languages for unmodeled scripts', () => {
+    const latin = candidateLanguagesForText('Bonjour tout le monde').map((l) => l.code);
+    expect(latin).toContain('fr');
+    expect(latin).toContain('en');
+    expect(latin).not.toContain('ja');
+
+    const cyrillic = candidateLanguagesForText('Привет мир').map((l) => l.code);
+    expect(cyrillic).toEqual(['ru', 'uk', 'be', 'bg', 'sr']);
+
+    const han = candidateLanguagesForText('東京大学').map((l) => l.code);
+    expect(han).toEqual(['ja', 'zh-hans', 'zh-hant']);
+
+    expect(candidateLanguagesForText('தமிழ் உரை')).toHaveLength(LANGUAGES.length);
   });
 });

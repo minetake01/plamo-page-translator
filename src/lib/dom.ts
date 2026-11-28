@@ -334,6 +334,20 @@ export function resolveTarget(document: Document, target: RegionTarget): Element
     .flatMap((table) => tableColumns(table).columns[target.column] ?? []);
 }
 
+/** Share of saved rules that resolve to at least one element in `document`. */
+export function ruleResolutionRate(document: Document, rules: RegionRule[]): number {
+  if (rules.length === 0) return 1;
+  let resolved = 0;
+  for (const rule of rules) {
+    try {
+      if (resolveTarget(document, rule.target).length > 0) resolved += 1;
+    } catch {
+      // Unresolvable selector counts as a miss.
+    }
+  }
+  return resolved / rules.length;
+}
+
 /**
  * Indexes the profile rules by element. The nearest ancestor with a rule decides, so a
  * manual `skip` inside a heuristic `translate` region still wins.

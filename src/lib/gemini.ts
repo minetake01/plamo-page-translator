@@ -1,4 +1,4 @@
-import { LANGUAGES, languageLabel } from './languages';
+import { candidateLanguagesForText, languageLabel } from './languages';
 import type { RegionAction, RegionInfo, Settings } from './types';
 
 export interface GeminiRegionResult {
@@ -6,20 +6,38 @@ export interface GeminiRegionResult {
   confidence: number;
 }
 
-const ACTION_CRITERIA = {
-  translate: 'Primary readable content such as article body, headings, captions, quotes.',
-  skip: 'Navigation, tabs, menus, buttons, file names, code, metadata, ads, cookie banners.',
-  labels_only: 'UI labels that are useful to translate but must not change layout.',
-  descend: 'Mixed container; classify its child regions separately.',
-} as const;
-
 export class GeminiError extends Error {
   override name = 'GeminiError';
   readonly status: number;
+  readonly retryAfterMs?: number;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, retryAfterMs?: number) {
     super(message);
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
+  }
+}
+
+function parseRetryAfterMs(header: string | null): number | undefined {
+  if (!header) return undefined;
+  const trimmed = header.trim();
+  if (/^\d+$/.test(trimmed)) {
+    const ms = Number.parseInt(trimmed, 10) * 1_000;
+    return Math.max(1_000, Math.min(300_000, ms));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    return Math.max(1_000, Math.min(300_000, dateMs - Date.now()));
+  }
+  return undefined;
+}
+
+export function sanitizePageUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return rawUrl.replace(/[?#].*$/, '');
   }
 }
 
@@ -35,7 +53,10 @@ async function post(settings: Settings, body: unknown): Promise<Record<string, u
     signal: AbortSignal.timeout(Math.max(5_000, settings.timeoutMs)),
   });
   if (!response.ok) {
-    throw new GeminiError(response.status, `Gemini returned HTTP ${response.status}`);
+    const retryAfterMs = response.status === 429
+      ? parseRetryAfterMs(response.headers.get('retry-after'))
+      : undefined;
+    throw new GeminiError(response.status, `Gemini returned HTTP ${response.status}`, retryAfterMs);
   }
   return (await response.json()) as Record<string, unknown>;
 }
@@ -52,11 +73,12 @@ export async function geminiDetectLanguage(
   settings: Settings,
   text: string,
 ): Promise<{ lang?: string; confidence: number }> {
+  const sample = text.slice(0, 800);
   const criteria: Record<string, string> = {};
-  for (const language of LANGUAGES) criteria[language.code] = language.label;
+  for (const language of candidateLanguagesForText(sample)) criteria[language.code] = language.label;
   const raw = await post(settings, {
     model: 'gemini-decision-1',
-    input: [{ type: 'text', text: text.slice(0, 2_000) }],
+    input: [{ type: 'text', text: sample }],
     questions: {
       lang: {
         type: 'choice',
@@ -87,9 +109,12 @@ export async function geminiClassifyRegions(
   const pageLang = context.pageLang ?? page.lang ?? '';
   const lines = [
     `Page: ${page.title || '(untitled)'}`,
-    `URL: ${page.url}`,
+    `URL: ${sanitizePageUrl(page.url)}`,
     `Reader language (translate into): ${target}`,
     pageLang ? `Detected page language: ${languageLabel(pageLang)}` : 'Detected page language: unknown',
+    'Decision criteria:',
+    '- YES (translate): Primary readable content such as article body, headings, descriptions, captions, quotes, comments.',
+    '- NO (skip): Navigation, tabs, menus, buttons, UI labels, file names, code, timestamps, metadata, ads, cookie banners, or mixed containers.',
     'Regions (viewport coordinates; screenshot shows the currently visible viewport, regions outside it are described by text outline):',
     'A region that repeats in a list or table is outlined once per item with the same label.',
     ...regions.map((region) => {
@@ -113,9 +138,8 @@ export async function geminiClassifyRegions(
   for (const region of regions) {
     const label = region.id.toUpperCase();
     questions[region.id] = {
-      type: 'choice',
-      instructions: `Region ${label} is <${region.tag}>${region.role ? ` with role ${region.role}` : ''}${region.repeat ? `, repeated as ${region.repeat}` : ''}. It contains: ${region.text.slice(0, 100)}. Should its text be translated for a reader of ${target}?`,
-      criteria: ACTION_CRITERIA,
+      type: 'noul',
+      instructions: `Region ${label} (<${region.tag}>${region.role ? ` role=${region.role}` : ''}${region.repeat ? `, ${region.repeat}` : ''}): should its text be translated for a ${target} reader?`,
     };
   }
   const raw = await post(settings, { model: 'gemini-decision-1', input, questions });
@@ -124,15 +148,14 @@ export async function geminiClassifyRegions(
   for (const region of regions) {
     const answer = answers[region.id];
     if (!answer || typeof answer !== 'object') continue;
-    const choice = (answer as { choice?: unknown }).choice;
-    const confidence = (answer as { confidence?: unknown }).confidence;
-    if (choice !== 'translate' && choice !== 'skip' && choice !== 'labels_only' && choice !== 'descend') {
-      continue;
+    const noul = (answer as { noul?: unknown }).noul;
+    if (typeof noul !== 'number') continue;
+    const probability = Math.max(0, Math.min(1, noul));
+    if (probability >= 0.5) {
+      result.set(region.id, { action: 'translate', confidence: probability });
+    } else {
+      result.set(region.id, { action: 'skip', confidence: 1 - probability });
     }
-    result.set(region.id, {
-      action: choice,
-      confidence: typeof confidence === 'number' ? confidence : 0,
-    });
   }
   return result;
 }
