@@ -270,10 +270,8 @@ async function classifyWithGemini(regions: RegionInfo[]): Promise<{ regions: Reg
   const answers = await send<Record<string, { action: RegionAction; confidence: number }>>({
     type: 'gemini:classify',
     viewport,
-    page: { title: document.title, url: location.href, lang: pageLang },
+    page: { title: document.title, url: location.href },
     regions: decision,
-    pageLang,
-    targetLang: targetLanguage(),
   });
   const merged = regions.map((region) => {
     const answer = answers[region.id];

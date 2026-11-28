@@ -158,7 +158,7 @@ async function handle(message: Message, sender: Browser.runtime.MessageSender): 
       case 'gemini:classify': {
         const settings = await getSettings();
         if (isGeminiPaused(settings)) return ok({});
-        const dedupeKey = `${sanitizePageUrl(message.page.url)}|${message.targetLang ?? ''}|${message.regions.map((r) => targetKey(r.target)).join(',')}`;
+        const dedupeKey = `${sanitizePageUrl(message.page.url)}|${message.regions.map((r) => targetKey(r.target)).join(',')}`;
         const existing = inflightClassify.get(dedupeKey);
         if (existing) return ok(await existing);
 
@@ -183,7 +183,6 @@ async function handle(message: Message, sender: Browser.runtime.MessageSender): 
               image,
               message.page,
               message.regions,
-              { targetLang: message.targetLang, pageLang: message.pageLang },
             );
             return Object.fromEntries(result);
           } catch (error) {

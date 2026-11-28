@@ -16,10 +16,8 @@ export type Message =
   | {
       type: 'gemini:classify';
       viewport?: { width: number; height: number };
-      page: { title: string; url: string; lang?: string };
+      page: { title: string; url: string };
       regions: RegionInfo[];
-      pageLang?: string;
-      targetLang?: string;
     }
   | { type: 'gemini:test' }
   | { type: 'probe' }

@@ -1,4 +1,4 @@
-import { candidateLanguagesForText, languageLabel } from './languages';
+import { candidateLanguagesForText } from './languages';
 import type { RegionAction, RegionInfo, Settings } from './types';
 
 export interface GeminiRegionResult {
@@ -100,20 +100,16 @@ export async function geminiDetectLanguage(
 export async function geminiClassifyRegions(
   settings: Settings,
   imageDataUrl: string | undefined,
-  page: { title: string; url: string; lang?: string },
+  page: { title: string; url: string },
   regions: RegionInfo[],
-  context: { targetLang?: string; pageLang?: string } = {},
 ): Promise<Map<string, GeminiRegionResult>> {
   if (regions.length === 0) return new Map();
-  const target = context.targetLang ? languageLabel(context.targetLang) : 'the target language';
-  const pageLang = context.pageLang ?? page.lang ?? '';
   const lines = [
     `Page: ${page.title || '(untitled)'}`,
     `URL: ${sanitizePageUrl(page.url)}`,
-    `Reader language (translate into): ${target}`,
-    pageLang ? `Detected page language: ${languageLabel(pageLang)}` : 'Detected page language: unknown',
+    'Task: Classify each region purely by its structural role on the page, regardless of what language its text is currently written in.',
     'Decision criteria:',
-    '- YES (translate): Primary readable content such as article body, headings, descriptions, captions, quotes, comments.',
+    '- YES (translate): Readable content meant for readers — article body, headings, descriptions, captions, quotes, posts, comments — regardless of language.',
     '- NO (skip): Navigation, tabs, menus, buttons, UI labels, file names, code, timestamps, metadata, ads, cookie banners, or mixed containers.',
     'Regions (viewport coordinates; screenshot shows the currently visible viewport, regions outside it are described by text outline):',
     'A region that repeats in a list or table is outlined once per item with the same label.',
@@ -139,7 +135,7 @@ export async function geminiClassifyRegions(
     const label = region.id.toUpperCase();
     questions[region.id] = {
       type: 'noul',
-      instructions: `Region ${label} (<${region.tag}>${region.role ? ` role=${region.role}` : ''}${region.repeat ? `, ${region.repeat}` : ''}): should its text be translated for a ${target} reader?`,
+      instructions: `Region ${label} (<${region.tag}>${region.role ? ` role=${region.role}` : ''}${region.repeat ? `, ${region.repeat}` : ''}): is this region readable content (not UI chrome, navigation, code, file names, or metadata), regardless of language?`,
     };
   }
   const raw = await post(settings, { model: 'gemini-decision-1', input, questions });

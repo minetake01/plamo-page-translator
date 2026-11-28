@@ -60,21 +60,24 @@ describe('geminiClassifyRegions', () => {
     const result = await geminiClassifyRegions(
       settings,
       'data:image/jpeg;base64,AAAA',
-      { title: 'Title', url: 'https://example.com/docs/a?secret=1#top', lang: 'en' },
+      { title: 'Title', url: 'https://example.com/docs/a?secret=1#top' },
       regions,
-      { targetLang: 'ja', pageLang: 'en' },
     );
 
     expect(fetchSpy).toHaveBeenCalledTimes(1);
     const body = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body));
     expect(body.input[0].text).toContain('URL: https://example.com/docs/a');
     expect(body.input[0].text).not.toContain('secret=1');
+    expect(body.input[0].text).not.toContain('Reader language');
+    expect(body.input[0].text).not.toContain('Detected page language');
+    expect(body.input[0].text).toContain('regardless of what language');
     expect(body.input[0].text).toContain('Decision criteria:');
     expect(body.input[1]).toMatchObject({ type: 'image', resolution: 'medium' });
 
     expect(body.questions.r0.type).toBe('noul');
     expect(body.questions.r0.criteria).toBeUndefined();
     expect(body.questions.r0.instructions).not.toContain('Article body text');
+    expect(body.questions.r0.instructions).toContain('regardless of language');
 
     expect(result.get('r0')).toEqual({ action: 'translate', confidence: 0.91 });
     expect(result.get('r1')).toEqual({ action: 'skip', confidence: 0.88 });
