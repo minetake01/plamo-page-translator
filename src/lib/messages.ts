@@ -15,14 +15,13 @@ export type Message =
   | { type: 'gemini:detect'; text: string }
   | {
       type: 'gemini:classify';
-      image?: string;
+      viewport?: { width: number; height: number };
       page: { title: string; url: string; lang?: string };
       regions: RegionInfo[];
       pageLang?: string;
       targetLang?: string;
     }
   | { type: 'gemini:test' }
-  | { type: 'capture:visible' }
   | { type: 'probe' }
   | {
       type: 'profile:match';

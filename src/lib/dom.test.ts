@@ -1,10 +1,14 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import {
+  buildPageContext,
   buildRuleIndex,
   collectPreviewRegions,
   collectRegions,
+  contextFor,
   effectiveAction,
   findTranslatableUnits,
+  findTranslatableUnitsInRoots,
+  hasTranslatableUnits,
   pageOptOut,
   pageScope,
   partitionRegions,
@@ -620,5 +624,64 @@ describe('pageScope', () => {
   it('prefers main when it carries the page text', () => {
     document.body.innerHTML = `<nav><a href="/">Home</a></nav><main><p>${'Only content here. '.repeat(10)}</p></main><footer>Legal</footer>`;
     expect(pageScope(document)).toBe(document.querySelector('main'));
+  });
+});
+
+describe('incremental and short-circuit helpers', () => {
+  it('scans only mutated roots, promotes inline roots to block ancestors, and deduplicates nested roots', () => {
+    document.body.innerHTML = `
+      <nav><a href="/">Home</a></nav>
+      <main>
+        <p id="p1">First <strong>inline</strong> sentence.</p>
+        <div id="box"><p id="p2">Second paragraph.</p></div>
+        <p id="p3">Untouched paragraph.</p>
+        <p id="p4" class="skip">Skipped paragraph.</p>
+      </main>`;
+    const rules: RegionRule[] = [
+      rule('.skip', 'skip'),
+      rule('nav a', 'translate'),
+    ];
+    const units = findTranslatableUnitsInRoots(
+      document,
+      [
+        document.querySelector('#p1 strong')!,
+        document.querySelector('#box')!,
+        document.querySelector('#p2')!,
+        document.querySelector('#p4')!,
+        document.querySelector('nav a')!,
+      ],
+      rules,
+    );
+    expect(units.map((u) => u.text)).toEqual([
+      'First inline sentence.',
+      'Second paragraph.',
+      'Home',
+    ]);
+  });
+
+  it('skips roots nested inside an excluded or skipped ancestor without forced rules', () => {
+    document.body.innerHTML = `
+      <nav><div id="inside-nav"><p>Nav item</p></div></nav>
+      <div class="notranslate"><p id="inside-excluded">Protected</p></div>`;
+    expect(
+      findTranslatableUnitsInRoots(document, [
+        document.querySelector('#inside-nav')!,
+        document.querySelector('#inside-excluded')!,
+      ]),
+    ).toEqual([]);
+  });
+
+  it('hasTranslatableUnits matches findTranslatableUnits with predicate', () => {
+    document.body.innerHTML = '<main><p>123</p><p>Hello world.</p></main>';
+    expect(hasTranslatableUnits(document, [], {}, (unit) => /[A-Za-z]/.test(unit.text))).toBe(true);
+    expect(hasTranslatableUnits(document, [], {}, (unit) => /[\u3040-\u30ff]/.test(unit.text))).toBe(false);
+  });
+
+  it('contextFor with prebuilt buildPageContext matches default contextFor', () => {
+    document.title = 'Docs Page';
+    document.head.innerHTML = '<meta name="description" content="Page summary">';
+    document.body.innerHTML = '<main><h1>Main Heading</h1><section><h2>Sub</h2><p id="target">Short</p></section></main>';
+    const target = document.querySelector('#target')!;
+    expect(contextFor(target, buildPageContext(document))).toBe(contextFor(target));
   });
 });

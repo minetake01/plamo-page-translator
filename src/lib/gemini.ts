@@ -90,7 +90,7 @@ export async function geminiClassifyRegions(
     `URL: ${page.url}`,
     `Reader language (translate into): ${target}`,
     pageLang ? `Detected page language: ${languageLabel(pageLang)}` : 'Detected page language: unknown',
-    'Regions (page coordinates):',
+    'Regions (viewport coordinates; screenshot shows the currently visible viewport, regions outside it are described by text outline):',
     'A region that repeats in a list or table is outlined once per item with the same label.',
     ...regions.map((region) => {
       const boxes = region.boxes

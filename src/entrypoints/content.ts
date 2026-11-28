@@ -1,10 +1,13 @@
 import {
+  buildPageContext,
   buildRuleIndex,
   collectPreviewRegions,
   collectRegions,
   contextFor,
   effectiveAction,
   findTranslatableUnits,
+  findTranslatableUnitsInRoots,
+  hasTranslatableUnits,
   isExcludedElement,
   isStructuralSkip,
   needsDecision,
@@ -14,13 +17,14 @@ import {
   resolveTarget,
   stableSelector,
   targetKey,
+  type PageContext,
   type RuleIndex,
   type TextUnit,
 } from '../lib/dom';
 import { applyMarkdown, restoreMarkdown, serializeInline, type MarkdownState } from '../lib/markdown';
 import { send } from '../lib/messages';
 import { blockSourceLang, isLikelyTargetBlock, normalizeLanguage, refinePageLanguage, sameLanguage } from '../lib/languages';
-import { pathPattern, skeletonSignature, viewportClass } from '../lib/profile';
+import { pathPattern, skeletonSignature, viewportClass, type Signature } from '../lib/profile';
 import { shouldAutoTranslate, sitePolicyFor, STORAGE_KEY } from '../lib/settings';
 import type {
   RegionAction,
@@ -31,6 +35,20 @@ import type {
   SiteProfile,
   Status,
 } from '../lib/types';
+
+interface QueueEntry {
+  unit: TextUnit;
+  distance: number;
+}
+
+interface NavigationLike {
+  addEventListener?: (type: string, listener: () => void) => void;
+}
+
+const VIEWPORT_BUFFER_TOP = -400;
+const VIEWPORT_BUFFER_BOTTOM = 800;
+const MAX_PENDING_ROOTS = 64;
+const PROTECTED_MUTATION_TAGS = new Set(['script', 'style', 'noscript', 'template', 'svg', 'canvas']);
 
 let settings: Settings | undefined;
 let status: Status = { state: 'idle', translated: 0, total: 0, failed: 0 };
@@ -51,11 +69,27 @@ let generation = 0;
 let running = false;
 let rerun = false;
 let rerunForce = false;
+let deferredStart = false;
 
 let applied: MarkdownState[] = [];
 const ownNodes = new Set<Node>();
+
+let activeQueue: QueueEntry[] = [];
+const deferredByTarget = new Map<Element, TextUnit[]>();
+let intersectionObserver: IntersectionObserver | null = null;
+let queuedAnchors = new WeakSet<Node>();
+const failedAnchors = new Set<Node>();
+let activeWorkers = 0;
+const drainResolvers: Array<() => void> = [];
+let currentIndex: RuleIndex | null = null;
+let currentPageContext: PageContext | null = null;
+
 let observer: MutationObserver | null = null;
 let observerTimer: number | undefined;
+let clickNavTimer: number | undefined;
+const pendingRoots = new Set<Element>();
+let pendingFullRescan = false;
+
 let lastUrl = currentUrl();
 let regionEditor: { close: () => void; refresh: () => void } | null = null;
 
@@ -66,8 +100,22 @@ function currentUrl(): string {
   return url.href;
 }
 
+function isSourceMode(): boolean {
+  return mode === 'source';
+}
+
 /** Everything but the failure count, which always follows `failedUnits`. */
 type StatusUpdate = Omit<Status, 'failed'>;
+
+function pruneFailedAnchors(): number {
+  for (const anchor of failedAnchors) {
+    if (!anchor.isConnected || ownNodes.has(anchor)) {
+      failedAnchors.delete(anchor);
+    }
+  }
+  failedUnits = failedAnchors.size;
+  return failedUnits;
+}
 
 /**
  * `failedUnits` is the only record of what a retry would attempt again, so the status takes its
@@ -94,6 +142,38 @@ function setStatus(next: StatusUpdate): void {
   }
 }
 
+function updateProgressStatus(stateOverride?: Status['state']): void {
+  const failed = pruneFailedAnchors();
+  const translated = applied.length;
+  const remaining = activeQueue.length + activeWorkers;
+  if (stateOverride === 'translating' || remaining > 0) {
+    setStatus({
+      state: 'translating',
+      translated,
+      total: translated + remaining + failed,
+      message: failed > 0 ? `${failed} 件を翻訳できませんでした` : undefined,
+    });
+    return;
+  }
+  if (translated === 0 && deferredByTarget.size === 0 && failed === 0) {
+    const target = targetLanguage();
+    const pageIsTarget = Boolean(pageLang) && pageLang === target;
+    setStatus({
+      state: pageIsTarget ? 'already-target' : 'idle',
+      translated: 0,
+      total: 0,
+      message: pageIsTarget ? 'このページは翻訳先の言語です' : '翻訳できるテキストがありません',
+    });
+    return;
+  }
+  setStatus({
+    state: 'done',
+    translated,
+    total: translated + failed,
+    message: failed > 0 ? `${failed} 件を翻訳できませんでした` : undefined,
+  });
+}
+
 /** The language sample ignores translated nodes and page chrome, so re-runs see the source. */
 function sampleText(): string {
   const scope = pageScope(document);
@@ -106,7 +186,7 @@ function sampleText(): string {
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
     if (isExcludedElement(node as Element) || isStructuralSkip(node as Element)) return;
-    for (const child of Array.from(node.childNodes)) visit(child);
+    for (let child = node.firstChild; child; child = child.nextSibling) visit(child);
   };
   visit(scope);
   return parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, 2_000);
@@ -133,9 +213,8 @@ function targetLanguage(): string {
   return normalizeLanguage(settings?.targetLang) ?? settings?.targetLang ?? 'ja';
 }
 
-function matchProfile(): Promise<SiteProfile | null> {
+function matchProfile(signature: Signature): Promise<SiteProfile | null> {
   if (profile) return Promise.resolve(profile);
-  const signature = skeletonSignature(document);
   return send<SiteProfile | null>({
     type: 'profile:match',
     query: {
@@ -156,15 +235,14 @@ async function classifyWithGemini(regions: RegionInfo[]): Promise<{ regions: Reg
   if (!settings?.geminiEnabled || !settings.geminiApiKey) return { regions, answered };
   const decision = regions.filter(needsDecision).slice(0, 30);
   if (decision.length === 0) return { regions, answered };
-  let image: string | undefined;
-  if (settings.geminiScreenshot) {
-    image = await captureFullPage(decision).catch(() => undefined);
-  }
   geminiCalls += 1;
   geminiRegions += decision.length;
+  const viewport = settings.geminiScreenshot && window === window.top
+    ? { width: window.innerWidth, height: window.innerHeight }
+    : undefined;
   const answers = await send<Record<string, { action: RegionAction; confidence: number }>>({
     type: 'gemini:classify',
-    image,
+    viewport,
     page: { title: document.title, url: location.href, lang: pageLang },
     regions: decision,
     pageLang,
@@ -179,21 +257,23 @@ async function classifyWithGemini(regions: RegionInfo[]): Promise<{ regions: Reg
   return { regions: merged, answered };
 }
 
-async function learnProfile(): Promise<SiteProfile | null> {
+async function learnProfile(signature: Signature = skeletonSignature(document)): Promise<SiteProfile | null> {
   if (profile) return profile;
-  const signature = skeletonSignature(document);
-  const regions = collectRegions(document, buildRuleIndex(document, []));
-  const decided = await classifyWithGemini(regions);
-  const rules: RegionRule[] = decided.regions
-    .filter((region) => decided.answered.has(region.id) && region.action !== 'descend')
-    .map((region) => ({
-      target: region.target,
-      // labels_only is not rendered yet; skipping is safer than changing a tab bar.
-      action: region.action === 'labels_only' ? 'skip' : region.action,
-      source: 'gemini' as const,
-      confidence: region.confidence,
-      scope: 'profile' as const,
-    }));
+  let rules: RegionRule[] = [];
+  if (settings?.geminiEnabled && settings.geminiApiKey) {
+    const regions = collectRegions(document, buildRuleIndex(document, []));
+    const decided = await classifyWithGemini(regions);
+    rules = decided.regions
+      .filter((region) => decided.answered.has(region.id) && region.action !== 'descend')
+      .map((region) => ({
+        target: region.target,
+        // labels_only is not rendered yet; skipping is safer than changing a tab bar.
+        action: region.action === 'labels_only' ? 'skip' : region.action,
+        source: 'gemini' as const,
+        confidence: region.confidence,
+        scope: 'profile' as const,
+      }));
+  }
   profile = await send<SiteProfile>({
     type: 'profile:save',
     profile: {
@@ -243,17 +323,18 @@ function protectedPredicate(index: RuleIndex): (element: Element) => boolean {
 async function translateUnit(unit: TextUnit, index: RuleIndex, target: string, runGeneration: number): Promise<boolean> {
   const serialized = serializeInline(unit.nodes, { isProtected: protectedPredicate(index) });
   if (!serialized.ok || serialized.markdown.trim() === '') return false;
+  currentPageContext ??= buildPageContext(document);
   const response = await send<{ text: string }>({
     type: 'translate',
     request: {
       text: serialized.markdown,
-      context: contextFor(unit.parent),
+      context: contextFor(unit.parent, currentPageContext),
       sourceLang: blockSourceLang(unit.text, pageLang),
       targetLang: target,
       form: target === 'ja' ? settings?.form : undefined,
     },
   });
-  if (runGeneration !== generation) return false;
+  if (runGeneration !== generation || mode === 'source') return false;
   const first = unit.nodes[0];
   if (!first || first.parentNode !== unit.parent) return false;
   const state = applyMarkdown(unit.parent, unit.nodes, response.text, serialized, {
@@ -261,6 +342,7 @@ async function translateUnit(unit: TextUnit, index: RuleIndex, target: string, r
     changeLang: settings?.langChange ?? true,
   });
   if (!state) return false;
+  failedAnchors.delete(first);
   applied.push(state);
   ownNodes.add(state.anchor);
   markOwn(state.inserted);
@@ -268,66 +350,192 @@ async function translateUnit(unit: TextUnit, index: RuleIndex, target: string, r
   return true;
 }
 
-async function translatePass(): Promise<void> {
+function observeTargetFor(unit: TextUnit): Element | null {
+  let candidate: Element | null = unit.parent;
+  if (candidate && getComputedStyle(candidate).display === 'contents') {
+    const elementChild = unit.nodes.find((node): node is Element => node.nodeType === Node.ELEMENT_NODE);
+    if (elementChild && getComputedStyle(elementChild).display !== 'contents') {
+      candidate = elementChild;
+    } else {
+      let ancestor: Element | null = candidate.parentElement;
+      while (ancestor && ancestor !== document.body && getComputedStyle(ancestor).display === 'contents') {
+        ancestor = ancestor.parentElement;
+      }
+      candidate = ancestor;
+    }
+  }
+  return candidate;
+}
+
+function ensureIntersectionObserver(): IntersectionObserver | null {
+  if (typeof IntersectionObserver === 'undefined') return null;
+  if (intersectionObserver) return intersectionObserver;
+  intersectionObserver = new IntersectionObserver(
+    (entries) => {
+      if (mode === 'source') return;
+      const revealed: TextUnit[] = [];
+      for (const entry of entries) {
+        if (!entry.isIntersecting) continue;
+        const target = entry.target;
+        intersectionObserver?.unobserve(target);
+        const units = deferredByTarget.get(target);
+        if (!units) continue;
+        deferredByTarget.delete(target);
+        for (const unit of units) {
+          const first = unit.nodes[0];
+          if (first) queuedAnchors.delete(first);
+          if (!first || first.parentNode !== unit.parent || ownNodes.has(first)) continue;
+          revealed.push(unit);
+        }
+      }
+      if (revealed.length === 0) return;
+      enqueueUnits(revealed);
+      if (document.visibilityState === 'visible') pumpWorkers();
+    },
+    { rootMargin: `${-VIEWPORT_BUFFER_TOP}px 0px ${VIEWPORT_BUFFER_BOTTOM}px 0px` },
+  );
+  return intersectionObserver;
+}
+
+function clearTranslationQueue(clearFailed = true): void {
+  activeQueue = [];
+  deferredByTarget.clear();
+  intersectionObserver?.disconnect();
+  queuedAnchors = new WeakSet<Node>();
+  if (clearFailed) {
+    failedAnchors.clear();
+    failedUnits = 0;
+  }
+}
+
+function enqueueUnits(units: TextUnit[]): void {
+  const ready: Array<{ unit: TextUnit; first: Node; target: Element | null }> = [];
+  const targets = new Set<Element>();
+  for (const unit of units) {
+    const first = unit.nodes[0];
+    if (!first || !first.isConnected || first.parentNode !== unit.parent) continue;
+    if (ownNodes.has(first) || queuedAnchors.has(first) || failedAnchors.has(first)) continue;
+    const target = observeTargetFor(unit);
+    if (target) targets.add(target);
+    ready.push({ unit, first, target });
+  }
+  if (ready.length === 0) return;
+
+  const rects = new Map<Element, DOMRect>();
+  for (const target of targets) {
+    rects.set(target, target.getBoundingClientRect());
+  }
+
+  const viewportHeight = Math.max(400, window.innerHeight || 900);
+  const io = ensureIntersectionObserver();
+
+  for (const { unit, first, target } of ready) {
+    const rect = target ? rects.get(target) : undefined;
+    const measurable = Boolean(rect && (rect.width > 0 || rect.height > 0));
+    if (io && target && measurable && rect && (rect.bottom < VIEWPORT_BUFFER_TOP || rect.top > viewportHeight + VIEWPORT_BUFFER_BOTTOM)) {
+      let bucket = deferredByTarget.get(target);
+      if (!bucket) {
+        bucket = [];
+        deferredByTarget.set(target, bucket);
+        io.observe(target);
+      }
+      bucket.push(unit);
+      queuedAnchors.add(first);
+      continue;
+    }
+
+    let distance = viewportHeight;
+    if (rect && measurable) {
+      if (rect.bottom >= 0 && rect.top <= viewportHeight) {
+        distance = Math.max(0, rect.top);
+      } else {
+        distance = viewportHeight + (rect.top > viewportHeight ? rect.top - viewportHeight : -rect.bottom);
+      }
+    }
+    activeQueue.push({ unit, distance });
+    queuedAnchors.add(first);
+  }
+
+  if (activeQueue.length > 1) {
+    activeQueue.sort((a, b) => a.distance - b.distance);
+  }
+}
+
+function waitForActiveDrain(): Promise<void> {
+  if (activeQueue.length === 0 && activeWorkers === 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    drainResolvers.push(resolve);
+  });
+}
+
+async function runWorker(): Promise<void> {
+  try {
+    for (;;) {
+      if (isSourceMode() || document.visibilityState !== 'visible') break;
+      const next = activeQueue.shift();
+      if (!next) break;
+      const unit = next.unit;
+      const first = unit.nodes[0];
+      if (first) queuedAnchors.delete(first);
+      if (!first || first.parentNode !== unit.parent || ownNodes.has(first)) continue;
+      const runGeneration = generation;
+      let ok = false;
+      try {
+        const index = currentIndex ?? buildRuleIndex(document, profile?.regions ?? []);
+        currentIndex = index;
+        ok = await translateUnit(unit, index, targetLanguage(), runGeneration);
+      } catch {
+        ok = false;
+      }
+      if (!ok && runGeneration === generation && !isSourceMode()) {
+        if (first.isConnected && !ownNodes.has(first)) {
+          failedAnchors.add(first);
+        }
+      }
+      if (runGeneration !== generation) continue;
+      updateProgressStatus('translating');
+    }
+  } finally {
+    activeWorkers -= 1;
+    if (activeWorkers === 0) {
+      if (!isSourceMode()) updateProgressStatus();
+      const resolvers = drainResolvers.splice(0);
+      for (const resolve of resolvers) resolve();
+    }
+  }
+}
+
+function pumpWorkers(): void {
+  if (mode === 'source' || document.visibilityState !== 'visible') return;
+  const limit = Math.max(1, Math.min(4, settings?.concurrency ?? 2));
+  if (activeQueue.length === 0) {
+    if (activeWorkers === 0) updateProgressStatus();
+    return;
+  }
+  updateProgressStatus('translating');
+  while (activeWorkers < limit && activeQueue.length > 0) {
+    activeWorkers += 1;
+    void runWorker();
+  }
+}
+
+async function translatePass(preScannedUnits?: TextUnit[]): Promise<void> {
   if (!settings) return;
   const target = targetLanguage();
   const rules = profile?.regions ?? [];
   const index = buildRuleIndex(document, rules);
-  const units = findTranslatableUnits(document, rules, { isOwn })
+  currentIndex = index;
+  currentPageContext = buildPageContext(document);
+  const units = preScannedUnits ?? findTranslatableUnits(document, rules, { isOwn, index })
     .filter((unit) => shouldTranslateUnit(unit, target));
-  failedUnits = 0;
-  if (units.length === 0) {
-    if (applied.length === 0) {
-      const pageIsTarget = Boolean(pageLang) && pageLang === target;
-      setStatus({
-        state: pageIsTarget ? 'already-target' : 'idle',
-        translated: 0,
-        total: 0,
-        message: pageIsTarget ? 'このページは翻訳先の言語です' : '翻訳できるテキストがありません',
-      });
-    } else {
-      setStatus({ state: 'done', translated: applied.length, total: applied.length });
-    }
+
+  enqueueUnits(units);
+  if (activeQueue.length === 0 && activeWorkers === 0) {
+    updateProgressStatus();
     return;
   }
-
-  let done = 0;
-  let cursor = 0;
-  const runGeneration = generation;
-  setStatus({ state: 'translating', translated: 0, total: units.length });
-  const workers = Array.from({ length: Math.max(1, Math.min(4, settings.concurrency)) }, async () => {
-    for (;;) {
-      const queueIndex = cursor;
-      cursor += 1;
-      if (queueIndex >= units.length) return;
-      if (runGeneration !== generation || mode === 'source') return;
-      const unit = units[queueIndex];
-      if (!unit) return;
-      let ok = false;
-      try {
-        ok = await translateUnit(unit, index, target, runGeneration);
-      } catch {
-        ok = false;
-      }
-      if (ok) done += 1;
-      else failedUnits += 1;
-      if (runGeneration !== generation) return;
-      setStatus({
-        state: 'translating',
-        translated: done,
-        total: units.length,
-        message: failedUnits > 0 ? `${failedUnits} 件を翻訳できませんでした` : undefined,
-      });
-    }
-  });
-  await Promise.all(workers);
-  if (runGeneration !== generation) return;
-  setStatus({
-    state: 'done',
-    translated: done,
-    total: units.length,
-    message: failedUnits > 0 ? `${failedUnits} 件を翻訳できませんでした` : undefined,
-  });
+  pumpWorkers();
+  await waitForActiveDrain();
 }
 
 /** The page declares itself to be in the language we would translate it into. */
@@ -359,11 +567,16 @@ function blockedStatus(current: Settings): StatusUpdate | undefined {
 
 async function start(force = false): Promise<void> {
   if (mode === 'source' && !force) return;
+  if (!force && document.visibilityState !== 'visible') {
+    deferredStart = true;
+    return;
+  }
   if (running) {
     rerun = true;
     rerunForce = rerunForce || force;
     return;
   }
+  deferredStart = false;
   running = true;
   try {
     settings = await send<Settings>({ type: 'settings:get' });
@@ -375,12 +588,29 @@ async function start(force = false): Promise<void> {
       }
     }
     await ensurePageLanguage();
+    let initialUnits: TextUnit[] | undefined;
     if (!profile) {
-      const matched = await matchProfile();
-      if (!matched && findTranslatableUnits(document, [], { isOwn }).length > 0) await learnProfile();
+      const signature = skeletonSignature(document);
+      const matched = await matchProfile(signature);
+      if (!matched) {
+        const target = targetLanguage();
+        if (settings.geminiEnabled && settings.geminiApiKey) {
+          if (hasTranslatableUnits(document, [], { isOwn }, (unit) => shouldTranslateUnit(unit, target))) {
+            await learnProfile(signature);
+          }
+        } else {
+          const emptyIndex = buildRuleIndex(document, []);
+          const scanned = findTranslatableUnits(document, [], { isOwn, index: emptyIndex })
+            .filter((unit) => shouldTranslateUnit(unit, target));
+          if (scanned.length > 0) {
+            await learnProfile(signature);
+          }
+          initialUnits = scanned;
+        }
+      }
     }
-    if (mode === 'source') return;
-    await translatePass();
+    if (isSourceMode()) return;
+    await translatePass(initialUnits);
     startObserver();
   } catch (error) {
     setStatus({ state: 'error', translated: 0, total: 0, message: error instanceof Error ? error.message : String(error) });
@@ -391,6 +621,8 @@ async function start(force = false): Promise<void> {
       const nextForce = rerunForce;
       rerunForce = false;
       void start(nextForce);
+    } else if (!isSourceMode() && document.visibilityState === 'visible' && (pendingFullRescan || pendingRoots.size > 0)) {
+      scheduleMutationFlush(50);
     }
   }
 }
@@ -398,7 +630,11 @@ async function start(force = false): Promise<void> {
 function restoreAll(): void {
   mode = 'source';
   generation += 1;
+  deferredStart = false;
+  pendingRoots.clear();
+  pendingFullRescan = false;
   stopObserver();
+  clearTranslationQueue(true);
   for (let index = applied.length - 1; index >= 0; index -= 1) {
     const state = applied[index];
     if (!state) continue;
@@ -407,7 +643,6 @@ function restoreAll(): void {
     unmarkOwn(state.inserted);
   }
   applied = [];
-  failedUnits = 0;
   setStatus({ state: 'idle', translated: 0, total: 0 });
   regionEditor?.refresh();
 }
@@ -423,7 +658,9 @@ function translateNow(): void {
  * twice and no page decision changes.
  */
 function retryFailed(): void {
-  if (mode === 'source' || failedUnits === 0) return;
+  if (mode === 'source' || pruneFailedAnchors() === 0) return;
+  failedAnchors.clear();
+  failedUnits = 0;
   void start(true);
 }
 
@@ -475,6 +712,7 @@ async function applyManualAction(target: RegionTarget, action: 'translate' | 'sk
   mode = 'manual';
   // In-flight translations carry the old rules and must not land on the rebuilt runs.
   generation += 1;
+  clearTranslationQueue(false);
   restoreAround(target);
   void start(true);
 }
@@ -561,6 +799,7 @@ function startRegionEditor(): void {
   const message = shadow.querySelector<HTMLElement>('.message')!;
   interface PlacedBox { element: Element; box: HTMLElement; clips: Element[] }
   interface EditorScope { id: string; label: string; target: RegionTarget }
+  interface BoxLayout { box: HTMLElement; hidden: boolean; cssText: string }
   let regions: RegionInfo[] = [];
   let index = buildRuleIndex(document, []);
   let placed: PlacedBox[] = [];
@@ -585,30 +824,10 @@ function startRegionEditor(): void {
     return clips;
   };
 
-  const placeOutline = (): void => {
-    if (!current?.isConnected) {
-      outline.style.display = 'none';
-      tag.style.display = 'none';
-      return;
-    }
-    const rect = current.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) {
-      outline.style.display = 'none';
-      tag.style.display = 'none';
-      return;
-    }
-    outline.style.display = 'block';
-    outline.style.left = `${rect.left}px`;
-    outline.style.top = `${rect.top}px`;
-    outline.style.width = `${rect.width}px`;
-    outline.style.height = `${rect.height}px`;
-    tag.style.display = 'block';
-    tag.style.left = `${Math.max(4, rect.left)}px`;
-    tag.style.top = `${Math.max(4, rect.top - 22)}px`;
-  };
-
   const place = (): void => {
     placeFrame = 0;
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
     const clipRects = new Map<Element, DOMRect>();
     const clipRectOf = (element: Element): DOMRect => {
       const cached = clipRects.get(element);
@@ -617,17 +836,23 @@ function startRegionEditor(): void {
       clipRects.set(element, rect);
       return rect;
     };
-    const position = (items: PlacedBox[]): void => {
+
+    const measureItems = (items: PlacedBox[]): BoxLayout[] => {
+      const updates: BoxLayout[] = [];
       for (const { element, box, clips } of items) {
+        if (!element.isConnected) {
+          updates.push({ box, hidden: true, cssText: '' });
+          continue;
+        }
         const rect = element.getBoundingClientRect();
-        if (!element.isConnected || rect.width <= 0 || rect.height <= 0) {
-          box.hidden = true;
+        if (rect.width <= 0 || rect.height <= 0) {
+          updates.push({ box, hidden: true, cssText: '' });
           continue;
         }
         let left = Math.max(rect.left, 0);
         let top = Math.max(rect.top, 0);
-        let right = Math.min(rect.right, window.innerWidth);
-        let bottom = Math.min(rect.bottom, window.innerHeight);
+        let right = Math.min(rect.right, viewportWidth);
+        let bottom = Math.min(rect.bottom, viewportHeight);
         for (const clip of clips) {
           const clipRect = clipRectOf(clip);
           left = Math.max(left, clipRect.left);
@@ -636,16 +861,40 @@ function startRegionEditor(): void {
           bottom = Math.min(bottom, clipRect.bottom);
         }
         if (right - left < 2 || bottom - top < 2) {
-          box.hidden = true;
+          updates.push({ box, hidden: true, cssText: '' });
           continue;
         }
-        box.hidden = false;
-        box.style.cssText = `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px`;
+        updates.push({
+          box,
+          hidden: false,
+          cssText: `left:${left}px;top:${top}px;width:${right - left}px;height:${bottom - top}px`,
+        });
       }
+      return updates;
     };
-    position(placed);
-    position(scopePlaced);
-    placeOutline();
+
+    // Batch all layout reads before any DOM style writes to avoid forced reflows.
+    const boxUpdates = [...measureItems(placed), ...measureItems(scopePlaced)];
+    const outlineRect = current?.isConnected ? current.getBoundingClientRect() : null;
+
+    for (const update of boxUpdates) {
+      update.box.hidden = update.hidden;
+      if (!update.hidden) update.box.style.cssText = update.cssText;
+    }
+
+    if (!outlineRect || outlineRect.width <= 0 || outlineRect.height <= 0) {
+      outline.style.display = 'none';
+      tag.style.display = 'none';
+      return;
+    }
+    outline.style.display = 'block';
+    outline.style.left = `${outlineRect.left}px`;
+    outline.style.top = `${outlineRect.top}px`;
+    outline.style.width = `${outlineRect.width}px`;
+    outline.style.height = `${outlineRect.height}px`;
+    tag.style.display = 'block';
+    tag.style.left = `${Math.max(4, outlineRect.left)}px`;
+    tag.style.top = `${Math.max(4, outlineRect.top - 22)}px`;
   };
 
   const schedulePlace = (): void => {
@@ -730,7 +979,7 @@ function startRegionEditor(): void {
     current = element;
     const enabled = effectiveAction(element, index) !== 'skip';
     tag.textContent = `${element.localName}${element.id ? `#${element.id}` : ''} — ${actionLabel(enabled)} — ${stableSelector(element)}`;
-    placeOutline();
+    place();
   };
 
   /** The pointer is off the page or over the editor's own bar, so nothing is hovered. */
@@ -780,7 +1029,7 @@ function startRegionEditor(): void {
     showScope(chosen);
     const enabled = effectiveAction(element, index) !== 'skip';
     tag.textContent = `${element.localName}${element.id ? `#${element.id}` : ''} — ${actionLabel(enabled)} — ${stableSelector(element)}`;
-    placeOutline();
+    place();
     showSelect(x, y);
   };
 
@@ -885,7 +1134,9 @@ function startRegionEditor(): void {
   document.addEventListener('scroll', schedulePlace, true);
   document.addEventListener('keydown', onKey, true);
   // Translation reflows the page without scrolling; re-measure often enough to follow it.
-  placeTimer = window.setInterval(schedulePlace, 750);
+  placeTimer = window.setInterval(() => {
+    if (document.visibilityState === 'visible') schedulePlace();
+  }, 750);
   regionEditor = { close, refresh };
   refresh();
 }
@@ -902,19 +1153,104 @@ function isOwnRecord(record: MutationRecord): boolean {
   return nodes.length > 0 && nodes.every((node) => ownNodes.has(node));
 }
 
-function schedulePass(delay = 600): void {
+function isInsideOwnHost(node: Node | null): boolean {
+  if (!node) return false;
+  const element = node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement;
+  return Boolean(element?.closest('[data-plamo-own]'));
+}
+
+function flushMutations(): void {
+  if (mode === 'source' || document.visibilityState !== 'visible') return;
+  if (!settings) {
+    pendingRoots.clear();
+    pendingFullRescan = false;
+    void start(false);
+    return;
+  }
+  if (running) return;
+  const full = pendingFullRescan;
+  pendingFullRescan = false;
+  const roots = Array.from(pendingRoots);
+  pendingRoots.clear();
+  if (!full && roots.length === 0) return;
+
+  const target = targetLanguage();
+  const rules = profile?.regions ?? [];
+  const index = buildRuleIndex(document, rules);
+  currentIndex = index;
+  currentPageContext = buildPageContext(document);
+  const scanned = full
+    ? findTranslatableUnits(document, rules, { isOwn, index })
+    : findTranslatableUnitsInRoots(document, roots, index, { isOwn });
+  const units = scanned.filter((unit) => shouldTranslateUnit(unit, target));
+  if (units.length === 0) return;
+  enqueueUnits(units);
+  pumpWorkers();
+}
+
+function scheduleMutationFlush(delayMs = 500): void {
   if (observerTimer !== undefined) window.clearTimeout(observerTimer);
   observerTimer = window.setTimeout(() => {
     observerTimer = undefined;
-    void start(false);
-  }, delay);
+    flushMutations();
+  }, delayMs);
 }
 
 function startObserver(): void {
   if (observer || !document.body) return;
   observer = new MutationObserver((records) => {
     if (mode === 'source') return;
-    if (records.some((record) => !isOwnRecord(record))) schedulePass();
+    if (checkUrlChange()) return;
+    let dirty = false;
+    for (const record of records) {
+      if (isOwnRecord(record) || isInsideOwnHost(record.target)) continue;
+      if (record.type === 'childList') {
+        for (const added of Array.from(record.addedNodes)) {
+          if (ownNodes.has(added)) continue;
+          if (added.nodeType === Node.ELEMENT_NODE) {
+            const element = added as Element;
+            if (PROTECTED_MUTATION_TAGS.has(element.localName) || element.closest('[data-plamo-own]')) continue;
+            pendingRoots.add(element);
+            dirty = true;
+          } else if (added.nodeType === Node.TEXT_NODE && (added as Text).data.trim() !== '') {
+            const parent = record.target.nodeType === Node.ELEMENT_NODE
+              ? (record.target as Element)
+              : record.target.parentElement;
+            if (parent && !PROTECTED_MUTATION_TAGS.has(parent.localName)) {
+              pendingRoots.add(parent);
+              dirty = true;
+            }
+          }
+        }
+      } else if (record.type === 'characterData') {
+        if ((record.target as Text).data.trim() === '') continue;
+        const parent = record.target.parentElement;
+        if (parent && !PROTECTED_MUTATION_TAGS.has(parent.localName)) {
+          pendingRoots.add(parent);
+          dirty = true;
+        }
+      } else if (record.type === 'attributes') {
+        const target = record.target;
+        if (target.nodeType !== Node.ELEMENT_NODE) continue;
+        const element = target as Element;
+        if (PROTECTED_MUTATION_TAGS.has(element.localName)) continue;
+        const attr = record.attributeName;
+        if (attr === 'hidden' && element.hasAttribute('hidden')) continue;
+        if (attr === 'aria-hidden' && element.getAttribute('aria-hidden') === 'true') continue;
+        if (attr === 'open' && !element.hasAttribute('open')) continue;
+        if ((element.textContent ?? '').trim() === '') continue;
+        pendingRoots.add(element);
+        dirty = true;
+      }
+    }
+    if (!dirty) return;
+    if (pendingRoots.size > MAX_PENDING_ROOTS) {
+      pendingFullRescan = true;
+      pendingRoots.clear();
+    }
+    if (document.visibilityState === 'visible') {
+      scheduleMutationFlush();
+    }
   });
   // Panels and menus are revealed by attributes (a class, `hidden`, `aria-hidden`), not by
   // inserted nodes, and a revealed block would otherwise keep its source language.
@@ -936,124 +1272,6 @@ function stopObserver(): void {
   }
 }
 
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, ms));
-}
-
-async function loadImage(src: string): Promise<HTMLImageElement> {
-  const image = new Image();
-  image.src = src;
-  await image.decode();
-  return image;
-}
-
-async function captureFullPage(regions: RegionInfo[]): Promise<string | undefined> {
-  const viewportHeight = Math.max(400, window.innerHeight);
-  const pageHeight = Math.max(viewportHeight, document.documentElement.scrollHeight, document.body?.scrollHeight ?? 0);
-  const fullHeight = Math.min(12_000, pageHeight);
-  const startY = window.scrollY;
-  const fixed = Array.from(document.querySelectorAll<HTMLElement>('*')).filter((element) => {
-    const style = getComputedStyle(element);
-    return style.position === 'fixed' || style.position === 'sticky';
-  });
-  const originalVisibility = fixed.map((element) => element.style.visibility);
-  const shots: Array<{ image: string; y: number }> = [];
-  try {
-    let y = 0;
-    for (;;) {
-      window.scrollTo(0, y);
-      await delay(140);
-      const actualY = window.scrollY;
-      const shot = await send<{ image: string }>({ type: 'capture:visible' });
-      shots.push({ image: shot.image, y: actualY });
-      if (shots.length === 1) fixed.forEach((element) => { element.style.visibility = 'hidden'; });
-      if (actualY + viewportHeight >= fullHeight - 1 || shots.length >= 40) break;
-      const next = actualY + viewportHeight - 80;
-      if (next <= actualY) break;
-      y = next;
-    }
-  } finally {
-    fixed.forEach((element, index) => { element.style.visibility = originalVisibility[index] ?? ''; });
-    window.scrollTo(0, startY);
-  }
-  if (shots.length === 0) return undefined;
-
-  const images = await Promise.all(shots.map((shot) => loadImage(shot.image)));
-  const first = images[0];
-  if (!first) return undefined;
-  const scale = first.width / Math.max(1, window.innerWidth);
-  const canvasHeight = Math.max(...images.map((image, index) => (shots[index]?.y ?? 0) * scale + image.height));
-  const canvas = document.createElement('canvas');
-  canvas.width = first.width;
-  canvas.height = Math.max(1, Math.min(12_000, canvasHeight));
-  const context = canvas.getContext('2d');
-  if (!context) return undefined;
-  images.forEach((image, index) => {
-    const top = (shots[index]?.y ?? 0) * scale;
-    context.drawImage(image, 0, top, image.width, image.height);
-  });
-
-  context.lineWidth = Math.max(2, Math.round(2 * scale));
-  context.strokeStyle = '#e11d48';
-  context.font = `${Math.round(16 * scale)}px Segoe UI, Arial`;
-  context.textBaseline = 'top';
-  for (const region of regions) {
-    // Every occurrence of a repeated part carries the same label, so a column or "the
-    // date of each entry" reads as one region. The label sits inside the top-right corner:
-    // adjacent cells leave no room outside the box, and text starts at the left.
-    const label = region.id.toUpperCase();
-    const labelWidth = context.measureText(label).width + 8 * scale;
-    for (const [x, top, width, boxHeight] of region.boxes) {
-      if (width <= 1 || boxHeight <= 1) continue;
-      const pageTop = (top + startY) * scale;
-      const right = (x + width) * scale;
-      context.strokeRect(x * scale, pageTop, width * scale, boxHeight * scale);
-      context.fillStyle = '#e11d48';
-      context.fillRect(right - labelWidth, pageTop, labelWidth, 22 * scale);
-      context.fillStyle = '#fff';
-      context.fillText(label, right - labelWidth + 4 * scale, pageTop + 3 * scale);
-    }
-  }
-
-  const maxWidth = 1_280;
-  const maxHeight = 6_000;
-  const ratio = Math.min(1, maxWidth / canvas.width, maxHeight / canvas.height);
-  if (ratio < 1) {
-    const scaled = document.createElement('canvas');
-    scaled.width = Math.max(1, Math.round(canvas.width * ratio));
-    scaled.height = Math.max(1, Math.round(canvas.height * ratio));
-    scaled.getContext('2d')?.drawImage(canvas, 0, 0, scaled.width, scaled.height);
-    return scaled.toDataURL('image/jpeg', 0.82);
-  }
-  return canvas.toDataURL('image/jpeg', 0.82);
-}
-
-browser.runtime.onMessage.addListener((message: ContentMessage) => {
-  if (message?.type === 'ui:toggle') {
-    if (mode === 'source') translateNow();
-    else restoreAll();
-    return Promise.resolve({ ok: true });
-  }
-  if (message?.type === 'ui:translate') {
-    translateNow();
-    return Promise.resolve({ ok: true });
-  }
-  if (message?.type === 'ui:retry') {
-    retryFailed();
-    return Promise.resolve({ ok: true });
-  }
-  if (message?.type === 'ui:restore') {
-    restoreAll();
-    return Promise.resolve({ ok: true });
-  }
-  if (message?.type === 'ui:preview') {
-    startRegionEditor();
-    return Promise.resolve({ ok: true });
-  }
-  if (message?.type === 'ui:status') return Promise.resolve(status);
-  return undefined;
-});
-
 async function applySettingsChange(): Promise<void> {
   const previousPolicy = settings ? sitePolicyFor(settings, location.origin) : undefined;
   try {
@@ -1073,15 +1291,9 @@ async function applySettingsChange(): Promise<void> {
   void start(false);
 }
 
-browser.storage.onChanged.addListener((changes, area) => {
-  if (area === 'local' && changes[STORAGE_KEY]) {
-    void applySettingsChange();
-  }
-});
-
-window.setInterval(() => {
+function checkUrlChange(): boolean {
   const url = currentUrl();
-  if (url === lastUrl) return;
+  if (url === lastUrl) return false;
   lastUrl = url;
   // The regions belong to the page that was previewed, not to the next route.
   regionEditor?.close();
@@ -1089,12 +1301,113 @@ window.setInterval(() => {
   // The next route can be in another language, so the page language is detected again.
   profile = null;
   pageLang = '';
-  failedUnits = 0;
-  if (mode === 'source') return;
+  currentIndex = null;
+  currentPageContext = null;
+  deferredStart = false;
+  pendingRoots.clear();
+  pendingFullRescan = false;
+  stopObserver();
+  clearTranslationQueue(true);
+  if (mode === 'source') return true;
   // A new route is a new page: the default decision applies again.
   mode = 'auto';
-  void start(false);
-}, 1_000);
+  if (document.visibilityState === 'visible') {
+    void start(false);
+  } else {
+    deferredStart = true;
+  }
+  return true;
+}
+
+function setupFrameListeners(): void {
+  browser.runtime.onMessage.addListener((message: ContentMessage) => {
+    if (message?.type === 'ui:toggle') {
+      if (mode === 'source') translateNow();
+      else restoreAll();
+      return Promise.resolve({ ok: true });
+    }
+    if (message?.type === 'ui:translate') {
+      translateNow();
+      return Promise.resolve({ ok: true });
+    }
+    if (message?.type === 'ui:retry') {
+      retryFailed();
+      return Promise.resolve({ ok: true });
+    }
+    if (message?.type === 'ui:restore') {
+      restoreAll();
+      return Promise.resolve({ ok: true });
+    }
+    if (message?.type === 'ui:preview') {
+      startRegionEditor();
+      return Promise.resolve({ ok: true });
+    }
+    if (message?.type === 'ui:status') return Promise.resolve(status);
+    return undefined;
+  });
+
+  browser.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes[STORAGE_KEY]) {
+      void applySettingsChange();
+    }
+  });
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') {
+      if (observerTimer !== undefined) {
+        window.clearTimeout(observerTimer);
+        observerTimer = undefined;
+      }
+      if (clickNavTimer !== undefined) {
+        window.clearTimeout(clickNavTimer);
+        clickNavTimer = undefined;
+      }
+      return;
+    }
+    if (checkUrlChange()) return;
+    if (mode === 'source') return;
+    if (deferredStart) {
+      deferredStart = false;
+      void start(false);
+      return;
+    }
+    if (pendingFullRescan || pendingRoots.size > 0) {
+      flushMutations();
+    }
+    if (activeQueue.length > 0) {
+      pumpWorkers();
+    }
+  });
+
+  window.addEventListener('popstate', () => {
+    checkUrlChange();
+  });
+
+  const navigation = (window as unknown as { navigation?: NavigationLike }).navigation;
+  navigation?.addEventListener?.('currententrychange', () => {
+    checkUrlChange();
+  });
+
+  document.addEventListener(
+    'click',
+    (event) => {
+      const anchor = (event.target as Element | null)?.closest?.('a[href]');
+      if (!anchor) return;
+      try {
+        const href = new URL((anchor as HTMLAnchorElement).href, location.href);
+        if (href.origin !== location.origin) return;
+      } catch {
+        return;
+      }
+      if (clickNavTimer !== undefined) window.clearTimeout(clickNavTimer);
+      clickNavTimer = window.setTimeout(() => {
+        clickNavTimer = undefined;
+        checkUrlChange();
+      }, 250);
+    },
+    { capture: true, passive: true },
+  );
+}
 
 export default defineContentScript({
   matches: ['http://*/*', 'https://*/*'],
@@ -1105,6 +1418,7 @@ export default defineContentScript({
   runAt: 'document_idle',
   main() {
     if (!isSameOriginFrame()) return;
+    setupFrameListeners();
     void start(false);
   },
 });

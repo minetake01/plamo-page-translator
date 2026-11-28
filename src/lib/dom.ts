@@ -67,12 +67,45 @@ export function pageOptOut(document: Document): boolean {
   return value === 'notranslate';
 }
 
-function getComputedStyleSafe(element: Element): CSSStyleDeclaration | null {
-  try {
-    return element.ownerDocument.defaultView?.getComputedStyle(element) ?? null;
-  } catch {
-    return null;
+let scanDepth = 0;
+let styleCache: WeakMap<Element, CSSStyleDeclaration | null> | null = null;
+let excludedAncestorCache: WeakMap<Element, boolean> | null = null;
+let excludedCache: WeakMap<Element, boolean> | null = null;
+
+function withScanCache<T>(fn: () => T): T {
+  const isOutermost = scanDepth === 0;
+  scanDepth += 1;
+  if (isOutermost) {
+    styleCache = new WeakMap();
+    excludedAncestorCache = new WeakMap();
+    excludedCache = new WeakMap();
+    resetReadableLengths();
   }
+  try {
+    return fn();
+  } finally {
+    scanDepth -= 1;
+    if (scanDepth === 0) {
+      styleCache = null;
+      excludedAncestorCache = null;
+      excludedCache = null;
+    }
+  }
+}
+
+function getComputedStyleSafe(element: Element): CSSStyleDeclaration | null {
+  if (styleCache) {
+    const cached = styleCache.get(element);
+    if (cached !== undefined) return cached;
+  }
+  let style: CSSStyleDeclaration | null = null;
+  try {
+    style = element.ownerDocument.defaultView?.getComputedStyle(element) ?? null;
+  } catch {
+    style = null;
+  }
+  styleCache?.set(element, style);
+  return style;
 }
 
 const BLOCK_DISPLAY = /^(block|list-item|table|table-row-group|table-header-group|table-footer-group|table-row|table-cell|table-caption|flow-root|flex|grid)$/;
@@ -84,10 +117,30 @@ export function isBlockElement(element: Element): boolean {
   return BLOCK_DISPLAY.test(style.display);
 }
 
+function hasExcludedSelectorAncestor(element: Element): boolean {
+  if (!excludedAncestorCache) return Boolean(element.closest(EXCLUDED_SELECTOR));
+  const cached = excludedAncestorCache.get(element);
+  if (cached !== undefined) return cached;
+  const matched = element.matches(EXCLUDED_SELECTOR)
+    || (element.parentElement ? hasExcludedSelectorAncestor(element.parentElement) : false);
+  excludedAncestorCache.set(element, matched);
+  return matched;
+}
+
 /** An element whose subtree must not be translated. */
 export function isExcludedElement(element: Element): boolean {
+  if (excludedCache) {
+    const cached = excludedCache.get(element);
+    if (cached !== undefined) return cached;
+  }
+  const excluded = computeExcludedElement(element);
+  excludedCache?.set(element, excluded);
+  return excluded;
+}
+
+function computeExcludedElement(element: Element): boolean {
   if (PROTECTED_TAGS.has(element.localName)) return true;
-  if (element.closest(EXCLUDED_SELECTOR)) return true;
+  if (hasExcludedSelectorAncestor(element)) return true;
   if ((element as HTMLElement).translate === false) return true;
   if (element.hasAttribute('hidden')) return true;
   const style = getComputedStyleSafe(element);
@@ -127,7 +180,7 @@ function hasBlockDescendant(element: Element): boolean {
   const cached = blockDescendants.get(element);
   if (cached && cached.generation === readableGeneration) return cached.value;
   let found = false;
-  for (const child of Array.from(element.children)) {
+  for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
     if (child.hasAttribute('hidden')) continue;
     const style = getComputedStyleSafe(child);
     if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
@@ -150,20 +203,20 @@ function readableText(element: Element): string {
   const cached = readableTexts.get(element);
   if (cached && cached.generation === readableGeneration) return cached.text;
   const parts: string[] = [];
-  const visit = (node: Node): void => {
-    if (node.nodeType === Node.TEXT_NODE) {
-      const chunk = (node as Text).data.replace(/\s+/g, ' ').trim();
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      const chunk = (child as Text).data.replace(/\s+/g, ' ').trim();
       if (chunk) parts.push(chunk);
-      return;
+      continue;
     }
-    if (node.nodeType !== Node.ELEMENT_NODE) return;
-    const child = node as Element;
-    if (PROTECTED_TAGS.has(child.localName) || child.hasAttribute('hidden')) return;
-    const style = getComputedStyleSafe(child);
-    if (style && (style.display === 'none' || style.visibility === 'hidden')) return;
-    for (const grandchild of Array.from(child.childNodes)) visit(grandchild);
-  };
-  for (const child of Array.from(element.childNodes)) visit(child);
+    if (child.nodeType !== Node.ELEMENT_NODE) continue;
+    const childElement = child as Element;
+    if (PROTECTED_TAGS.has(childElement.localName) || childElement.hasAttribute('hidden')) continue;
+    const style = getComputedStyleSafe(childElement);
+    if (style && (style.display === 'none' || style.visibility === 'hidden')) continue;
+    const chunk = readableText(childElement);
+    if (chunk) parts.push(chunk);
+  }
   const text = parts.join(' ');
   readableTexts.set(element, { generation: readableGeneration, text });
   return text;
@@ -220,6 +273,10 @@ export interface RuleIndex {
   forced: Set<Element>;
   /** Ancestors of forced elements; a skip region still has to be entered to reach them. */
   forcedPaths: Set<Element>;
+  ruleActionCache?: WeakMap<Element, RegionAction | null>;
+  skipCache?: WeakMap<Element, boolean>;
+  translateCache?: WeakMap<Element, boolean>;
+  effectiveCache?: WeakMap<Element, RegionAction>;
 }
 
 export function targetKey(target: RegionTarget): string {
@@ -282,8 +339,17 @@ export function resolveTarget(document: Document, target: RegionTarget): Element
  * manual `skip` inside a heuristic `translate` region still wins.
  */
 export function buildRuleIndex(document: Document, rules: RegionRule[]): RuleIndex {
+  const index: RuleIndex = {
+    rules: new Map(),
+    forced: new Set(),
+    forcedPaths: new Set(),
+    ruleActionCache: new WeakMap(),
+    skipCache: new WeakMap(),
+    translateCache: new WeakMap(),
+    effectiveCache: new WeakMap(),
+  };
+  if (rules.length === 0) return index;
   const priority = { heuristic: 0, gemini: 1, manual: 2 } as const;
-  const index: RuleIndex = { rules: new Map(), forced: new Set(), forcedPaths: new Set() };
   const ordered = [...rules].sort(
     (a, b) => (priority[a.source] ?? 0) - (priority[b.source] ?? 0),
   );
@@ -306,22 +372,62 @@ export function buildRuleIndex(document: Document, rules: RegionRule[]): RuleInd
   return index;
 }
 
+function nearestRuleAction(element: Element, index: RuleIndex): RegionAction | null {
+  const cache = index.ruleActionCache;
+  if (cache) {
+    const cached = cache.get(element);
+    if (cached !== undefined) return cached;
+  }
+  const ownRule = index.rules.get(element);
+  const action = ownRule
+    ? ownRule.action
+    : element.parentElement
+      ? nearestRuleAction(element.parentElement, index)
+      : null;
+  cache?.set(element, action);
+  return action;
+}
+
+function hasStructuralSkipAncestor(element: Element, index: RuleIndex): boolean {
+  const cache = index.skipCache;
+  if (cache) {
+    const cached = cache.get(element);
+    if (cached !== undefined) return cached;
+  }
+  const value = isStructuralSkip(element)
+    || (element.parentElement ? hasStructuralSkipAncestor(element.parentElement, index) : false);
+  cache?.set(element, value);
+  return value;
+}
+
+function hasStructuralTranslateAncestor(element: Element, index: RuleIndex): boolean {
+  const cache = index.translateCache;
+  if (cache) {
+    const cached = cache.get(element);
+    if (cached !== undefined) return cached;
+  }
+  const value = isStructuralTranslate(element)
+    || (element.parentElement ? hasStructuralTranslateAncestor(element.parentElement, index) : false);
+  cache?.set(element, value);
+  return value;
+}
+
 /**
  * Resolves the action for an element: the nearest profile rule wins, then structural
  * skip, then structural translate, then `descend`.
  */
 export function effectiveAction(element: Element, index: RuleIndex): RegionAction {
-  for (let current: Element | null = element; current; current = current.parentElement) {
-    const rule = index.rules.get(current);
-    if (rule) return rule.action;
-  }
-  for (let current: Element | null = element; current; current = current.parentElement) {
-    if (isStructuralSkip(current)) return 'skip';
-  }
-  for (let current: Element | null = element; current; current = current.parentElement) {
-    if (isStructuralTranslate(current)) return 'translate';
-  }
-  return 'descend';
+  const cached = index.effectiveCache?.get(element);
+  if (cached !== undefined) return cached;
+  const action: RegionAction =
+    nearestRuleAction(element, index) ??
+    (hasStructuralSkipAncestor(element, index)
+      ? 'skip'
+      : hasStructuralTranslateAncestor(element, index)
+        ? 'translate'
+        : 'descend');
+  index.effectiveCache?.set(element, action);
+  return action;
 }
 
 export function blockText(element: Element): string {
@@ -388,10 +494,19 @@ function translatableText(node: Node, index: RuleIndex): string {
   const element = node as Element;
   if (isExcludedElement(element)) return '';
   if (effectiveAction(element, index) === 'skip' && !index.forcedPaths.has(element)) return '';
-  return Array.from(element.childNodes).map((child) => translatableText(child, index)).join('');
+  let out = '';
+  for (let child = element.firstChild; child; child = child.nextSibling) {
+    out += translatableText(child, index);
+  }
+  return out;
 }
 
-function pushUnits(parent: Element, nodes: Node[], units: TextUnit[], index: RuleIndex): void {
+function pushUnits(
+  parent: Element,
+  nodes: Node[],
+  index: RuleIndex,
+  emit: (unit: TextUnit) => boolean,
+): boolean {
   const expanded: Node[] = [];
   for (const node of nodes) {
     if (node.nodeType === Node.TEXT_NODE && (node as Text).data.length > MAX_UNIT_CHARS) {
@@ -404,14 +519,17 @@ function pushUnits(parent: Element, nodes: Node[], units: TextUnit[], index: Rul
   let current: Node[] = [];
   let chars = 0;
   let slots = 0;
-  const flush = (): void => {
+  const flush = (): boolean => {
     if (current.length > 0) {
-      const text = current.map((node) => translatableText(node, index)).join('').replace(/\s+/g, ' ').trim();
-      if (text !== '') units.push({ parent, nodes: current, text });
+      let raw = '';
+      for (const node of current) raw += translatableText(node, index);
+      const text = raw.replace(/\s+/g, ' ').trim();
+      if (text !== '' && !emit({ parent, nodes: current, text })) return false;
     }
     current = [];
     chars = 0;
     slots = 0;
+    return true;
   };
   for (const node of expanded) {
     const size = measure(node);
@@ -419,31 +537,41 @@ function pushUnits(parent: Element, nodes: Node[], units: TextUnit[], index: Rul
       current.push(node);
       continue;
     }
-    if (chars > 0 && (chars + size.chars > MAX_UNIT_CHARS || slots + size.slots > MAX_UNIT_SLOTS)) flush();
+    if (chars > 0 && (chars + size.chars > MAX_UNIT_CHARS || slots + size.slots > MAX_UNIT_SLOTS)) {
+      if (!flush()) return false;
+    }
     current.push(node);
     chars += size.chars;
     slots += size.slots;
   }
-  flush();
+  return flush();
 }
 
 export interface UnitScanOptions {
   /** Nodes this extension inserted; runs stop at them so translated text is never re-sent. */
   isOwn?: (node: Node) => boolean;
+  /** Prebuilt rule index to reuse across multiple root scans. */
+  index?: RuleIndex;
 }
 
-function visit(element: Element, index: RuleIndex, units: TextUnit[], isOwn: (node: Node) => boolean): void {
-  if (isExcludedElement(element)) return;
+function visit(
+  element: Element,
+  index: RuleIndex,
+  isOwn: (node: Node) => boolean,
+  emit: (unit: TextUnit) => boolean,
+): boolean {
+  if (isExcludedElement(element)) return true;
   const skipSelf = effectiveAction(element, index) === 'skip';
-  if (skipSelf && !index.forced.has(element) && !index.forcedPaths.has(element)) return;
+  if (skipSelf && !index.forced.has(element) && !index.forcedPaths.has(element)) return true;
   let run: Node[] = [];
-  const flush = (): void => {
-    if (run.length > 0) pushUnits(element, run, units, index);
+  const flush = (): boolean => {
+    if (run.length > 0 && !pushUnits(element, run, index, emit)) return false;
     run = [];
+    return true;
   };
-  for (const child of Array.from(element.childNodes)) {
+  for (let child = element.firstChild; child; child = child.nextSibling) {
     if (isOwn(child)) {
-      flush();
+      if (!flush()) return false;
       continue;
     }
     if (child.nodeType === Node.TEXT_NODE) {
@@ -453,8 +581,8 @@ function visit(element: Element, index: RuleIndex, units: TextUnit[], isOwn: (no
     if (child.nodeType !== Node.ELEMENT_NODE) continue;
     const childElement = child as Element;
     if (isBlockElement(childElement) || hasBlockDescendant(childElement)) {
-      flush();
-      visit(childElement, index, units, isOwn);
+      if (!flush()) return false;
+      if (!visit(childElement, index, isOwn, emit)) return false;
       continue;
     }
     // Inline elements stay in the run; excluded ones become protected slots during
@@ -462,7 +590,7 @@ function visit(element: Element, index: RuleIndex, units: TextUnit[], isOwn: (no
     if (skipSelf && !index.forced.has(childElement) && !index.forcedPaths.has(childElement)) continue;
     run.push(childElement);
   }
-  flush();
+  return flush();
 }
 
 export function findTranslatableUnits(
@@ -472,10 +600,103 @@ export function findTranslatableUnits(
 ): TextUnit[] {
   const units: TextUnit[] = [];
   if (!document.body) return units;
-  resetReadableLengths();
-  const isOwn = options.isOwn ?? (() => false);
-  visit(document.body, buildRuleIndex(document, rules), units, isOwn);
+  withScanCache(() => {
+    const isOwn = options.isOwn ?? (() => false);
+    const index = options.index ?? buildRuleIndex(document, rules);
+    visit(document.body, index, isOwn, (unit) => {
+      units.push(unit);
+      return true;
+    });
+  });
   return units;
+}
+
+function hasBlockedAncestor(element: Element, body: Element, index: RuleIndex): boolean {
+  for (let current = element.parentElement; current; current = current.parentElement) {
+    if (isExcludedElement(current)) return true;
+    if (effectiveAction(current, index) === 'skip' && !index.forced.has(current) && !index.forcedPaths.has(current)) {
+      return true;
+    }
+    if (current === body) break;
+  }
+  return false;
+}
+
+/**
+ * Scans only the given mutated elements (promoted to their enclosing block containers
+ * and deduplicated so overlapping subtrees are visited once).
+ */
+export function findTranslatableUnitsInRoots(
+  document: Document,
+  roots: Iterable<Element>,
+  rulesOrIndex: RegionRule[] | RuleIndex = [],
+  options: UnitScanOptions = {},
+): TextUnit[] {
+  const units: TextUnit[] = [];
+  const body = document.body;
+  if (!body) return units;
+  withScanCache(() => {
+    const isOwn = options.isOwn ?? (() => false);
+    const index = options.index ?? (Array.isArray(rulesOrIndex) ? buildRuleIndex(document, rulesOrIndex) : rulesOrIndex);
+    const candidates = new Set<Element>();
+    for (const candidate of roots) {
+      if (!candidate.isConnected) continue;
+      if (candidate !== body && !body.contains(candidate)) continue;
+      let root: Element = candidate;
+      while (root !== body && !isBlockElement(root) && root.parentElement) {
+        root = root.parentElement;
+      }
+      candidates.add(root);
+    }
+    if (candidates.size === 0) return;
+
+    const topRoots: Element[] = [];
+    for (const root of candidates) {
+      let nested = false;
+      if (candidates.size > 1) {
+        for (let current = root.parentElement; current; current = current.parentElement) {
+          if (candidates.has(current)) {
+            nested = true;
+            break;
+          }
+          if (current === body) break;
+        }
+      }
+      if (!nested) topRoots.push(root);
+    }
+
+    for (const root of topRoots) {
+      if (hasBlockedAncestor(root, body, index)) continue;
+      visit(root, index, isOwn, (unit) => {
+        units.push(unit);
+        return true;
+      });
+    }
+  });
+  return units;
+}
+
+/** Returns true as soon as at least one translatable unit matching `predicate` is found. */
+export function hasTranslatableUnits(
+  document: Document,
+  rules: RegionRule[] = [],
+  options: UnitScanOptions = {},
+  predicate?: (unit: TextUnit) => boolean,
+): boolean {
+  if (!document.body) return false;
+  let found = false;
+  withScanCache(() => {
+    const isOwn = options.isOwn ?? (() => false);
+    const index = options.index ?? buildRuleIndex(document, rules);
+    visit(document.body, index, isOwn, (unit) => {
+      if (!predicate || predicate(unit)) {
+        found = true;
+        return false;
+      }
+      return true;
+    });
+  });
+  return found;
 }
 
 /**
@@ -523,10 +744,10 @@ function stableClasses(element: Element): string[] {
 
 function selectorPart(element: Element): string {
   const classes = stableClasses(element).slice(0, 2);
-  const parent: Element | null = element.parentElement;
-  const sameTag = parent
-    ? Array.from(parent.children).filter((child: Element) => child.localName === element.localName).indexOf(element) + 1
-    : 1;
+  let sameTag = 1;
+  for (let prev = element.previousElementSibling; prev; prev = prev.previousElementSibling) {
+    if (prev.localName === element.localName) sameTag += 1;
+  }
   return `${element.localName}${classes.map((name) => `.${name}`).join('')}:nth-of-type(${sameTag})`;
 }
 
@@ -562,17 +783,31 @@ export function stableSelector(element: Element): string {
   return parts.join(' > ');
 }
 
-export function contextFor(element: Element): string {
-  const document = element.ownerDocument;
+export interface PageContext {
+  title: string;
+  description: string;
+  h1: string;
+}
+
+export function buildPageContext(document: Document): PageContext {
+  return {
+    title: document.title,
+    description: document.querySelector('meta[name="description"]')?.getAttribute('content') ?? '',
+    h1: document.querySelector('h1')?.textContent ?? '',
+  };
+}
+
+export function contextFor(element: Element, pageContext?: PageContext): string {
+  const shared = pageContext ?? buildPageContext(element.ownerDocument);
   const section = element.closest('section, article, main');
   const nearestHeading = section?.querySelector('h1, h2, h3')?.textContent ?? '';
   const previous = element.previousElementSibling?.textContent ?? '';
   const next = element.nextElementSibling?.textContent ?? '';
   const text = blockText(element);
   const parts = [
-    document.title,
-    document.querySelector('meta[name="description"]')?.getAttribute('content') ?? '',
-    document.querySelector('h1')?.textContent ?? '',
+    shared.title,
+    shared.description,
+    shared.h1,
     nearestHeading,
   ];
   if (text.length < 80) {
@@ -634,7 +869,7 @@ function isBlockLayout(element: Element): boolean {
 
 function meaningfulChildren(element: Element, hasLayout: boolean): Element[] {
   const children: Element[] = [];
-  for (const child of Array.from(element.children)) {
+  for (let child = element.firstElementChild; child; child = child.nextElementSibling) {
     if (isExcludedElement(child) || isInvisibleBox(child, hasLayout)) continue;
     if (readableTextLength(child) === 0) continue;
     children.push(child);
@@ -669,7 +904,12 @@ function commonTagGroup(children: Element[], isList: boolean): { items: Element[
   const byTag = new Map<string, Element[]>();
   for (const child of children) {
     if (!isList && !isBlockLayout(child)) continue;
-    byTag.set(child.localName, [...(byTag.get(child.localName) ?? []), child]);
+    let list = byTag.get(child.localName);
+    if (!list) {
+      list = [];
+      byTag.set(child.localName, list);
+    }
+    list.push(child);
   }
   let tag = '';
   let group: Element[] = [];
@@ -697,7 +937,12 @@ function commonTagGroup(children: Element[], isList: boolean): { items: Element[
     const sigGroups = new Map<string, Element[]>();
     for (const child of group) {
       const sig = itemSignature(child);
-      sigGroups.set(sig, [...(sigGroups.get(sig) ?? []), child]);
+      let members = sigGroups.get(sig);
+      if (!members) {
+        members = [];
+        sigGroups.set(sig, members);
+      }
+      members.push(child);
     }
     let bestSig = '';
     let bestItems: Element[] = [];
@@ -942,7 +1187,12 @@ function listParts(
     for (const kids of visChildrenPerItem) {
       for (const child of kids) {
         const key = keyOf(child);
-        groups.set(key, [...(groups.get(key) ?? []), child]);
+        let list = groups.get(key);
+        if (!list) {
+          list = [];
+          groups.set(key, list);
+        }
+        list.push(child);
       }
     }
     const coreShared = Array.from(groups.entries()).filter(
@@ -973,7 +1223,12 @@ function listParts(
       const first = elements[0]!;
       const classes = stableClasses(first);
       if (classes.length > 0 && key.includes('.')) {
-        classedByTag.set(first.localName, [...(classedByTag.get(first.localName) ?? []), classes[0]!]);
+        let list = classedByTag.get(first.localName);
+        if (!list) {
+          list = [];
+          classedByTag.set(first.localName, list);
+        }
+        list.push(classes[0]!);
       }
     }
     const parts = shared.map(([key, elements]) => {
@@ -1087,7 +1342,12 @@ function isInteractiveForm(element: Element): boolean {
   return Boolean(element.querySelector('input:not([type="hidden"]):not([type="submit"]), select, textarea'));
 }
 
-function isProseContainer(element: Element, hasLayout: boolean, index?: RuleIndex): boolean {
+function isProseContainer(
+  element: Element,
+  hasLayout: boolean,
+  index?: RuleIndex,
+  repeatedFn: (el: Element) => RepeatedStructureResult | null = (el) => repeatedStructure(el, hasLayout),
+): boolean {
   const kids = layoutChildren(element, hasLayout, index);
   if (kids.length === 0) return true;
   const total = Math.max(1, readableTextLength(element));
@@ -1096,7 +1356,7 @@ function isProseContainer(element: Element, hasLayout: boolean, index?: RuleInde
   let sectionCount = 0;
   for (const child of kids) {
     if (PROSE_CHILD_TAGS.has(child.localName)) {
-      if (LIST_TAGS.has(child.localName) && repeatedStructure(child, hasLayout)) continue;
+      if (LIST_TAGS.has(child.localName) && repeatedFn(child)) continue;
       proseCount += 1;
       proseLen += readableTextLength(child);
     } else if (child.localName === 'section') {
@@ -1213,247 +1473,257 @@ function selectOutlineBoxes(elements: Element[], hasLayout: boolean): Box[] {
 }
 
 function partitionRegionEntries(document: Document, index: RuleIndex, limit: number): PartitionEntry[] {
-  const entries: PartitionEntry[] = [];
-  if (!document.body) return entries;
-  resetReadableLengths();
-  const hasLayout = hasLayoutMetrics(document);
-  const bodyLength = Math.max(1, readableTextLength(document.body));
-  const ruleAncestors = buildRuleAncestors(index);
-  const boundaryCache = new WeakMap<Element, boolean>();
+  return withScanCache(() => {
+    const entries: PartitionEntry[] = [];
+    if (!document.body) return entries;
+    const hasLayout = hasLayoutMetrics(document);
+    const bodyLength = Math.max(1, readableTextLength(document.body));
+    const ruleAncestors = buildRuleAncestors(index);
+    const boundaryCache = new WeakMap<Element, boolean>();
+    const repeatedCache = new WeakMap<Element, RepeatedStructureResult | null>();
 
-  const hasRuleInSubtree = (element: Element): boolean =>
-    index.rules.has(element) || ruleAncestors.has(element);
-
-  const makeEntry = (
-    elements: Element[],
-    target: RegionTarget,
-    action: RegionAction,
-    level: number,
-    repeat?: string,
-    overrideConfidence?: number,
-  ): PartitionEntry | null => {
-    const stats = densityStats(elements);
-    if (stats.text.trim() === '' || !/\p{L}/u.test(stats.text)) return null;
-    const first = elements[0]!;
-    return {
-      elements,
-      info: {
-        id: '',
-        target,
-        tag: first.localName,
-        role: first.getAttribute('role') ?? undefined,
-        level,
-        boxes: selectOutlineBoxes(elements, hasLayout),
-        repeat,
-        text: stats.text.slice(0, 80),
-        linkDensity: stats.linkDensity,
-        codeDensity: stats.codeDensity,
-        action,
-        confidence: overrideConfidence ?? regionConfidence(elements, action, index, stats),
-        mixed: stats.linkDensity > 0.2 && stats.linkDensity < 0.6,
-      },
+    const cachedRepeated = (element: Element): RepeatedStructureResult | null => {
+      const cached = repeatedCache.get(element);
+      if (cached !== undefined) return cached;
+      const value = repeatedStructure(element, hasLayout);
+      repeatedCache.set(element, value);
+      return value;
     };
-  };
 
-  const collectRuleExceptions = (root: Element, rootAction: RegionAction): PartitionEntry[] => {
-    if (!ruleAncestors.has(root)) return [];
-    const exceptions: PartitionEntry[] = [];
-    const walk = (node: Element, inherited: RegionAction): void => {
-      for (const child of Array.from(node.children)) {
-        if (isExcludedElement(child) || isInvisibleBox(child, hasLayout)) continue;
-        if (!hasRuleInSubtree(child)) continue;
-        const rule = index.rules.get(child);
-        if (rule) {
-          const nextAction = effectiveAction(child, index);
-          if (nextAction !== inherited) {
-            const entry = makeEntry([child], { kind: 'selector', selector: stableSelector(child) }, nextAction, 1);
-            if (entry) exceptions.push(entry);
+    const hasRuleInSubtree = (element: Element): boolean =>
+      index.rules.has(element) || ruleAncestors.has(element);
+
+    const makeEntry = (
+      elements: Element[],
+      target: RegionTarget,
+      action: RegionAction,
+      level: number,
+      repeat?: string,
+      overrideConfidence?: number,
+    ): PartitionEntry | null => {
+      const stats = densityStats(elements);
+      if (stats.text.trim() === '' || !/\p{L}/u.test(stats.text)) return null;
+      const first = elements[0]!;
+      return {
+        elements,
+        info: {
+          id: '',
+          target,
+          tag: first.localName,
+          role: first.getAttribute('role') ?? undefined,
+          level,
+          boxes: selectOutlineBoxes(elements, hasLayout),
+          repeat,
+          text: stats.text.slice(0, 80),
+          linkDensity: stats.linkDensity,
+          codeDensity: stats.codeDensity,
+          action,
+          confidence: overrideConfidence ?? regionConfidence(elements, action, index, stats),
+          mixed: stats.linkDensity > 0.2 && stats.linkDensity < 0.6,
+        },
+      };
+    };
+
+    const collectRuleExceptions = (root: Element, rootAction: RegionAction): PartitionEntry[] => {
+      if (!ruleAncestors.has(root)) return [];
+      const exceptions: PartitionEntry[] = [];
+      const walk = (node: Element, inherited: RegionAction): void => {
+        for (const child of Array.from(node.children)) {
+          if (isExcludedElement(child) || isInvisibleBox(child, hasLayout)) continue;
+          if (!hasRuleInSubtree(child)) continue;
+          const rule = index.rules.get(child);
+          if (rule) {
+            const nextAction = effectiveAction(child, index);
+            if (nextAction !== inherited) {
+              const entry = makeEntry([child], { kind: 'selector', selector: stableSelector(child) }, nextAction, 1);
+              if (entry) exceptions.push(entry);
+            }
+            walk(child, nextAction);
+          } else {
+            walk(child, inherited);
           }
-          walk(child, nextAction);
-        } else {
-          walk(child, inherited);
         }
-      }
+      };
+      walk(root, rootAction);
+      return exceptions;
     };
-    walk(root, rootAction);
-    return exceptions;
-  };
 
-  const containsBoundary = (element: Element): boolean => {
-    const cached = boundaryCache.get(element);
-    if (cached !== undefined) return cached;
-    let result = false;
-    const selfLen = Math.max(1, readableTextLength(element));
-    const proseSelf = isProseContainer(element, hasLayout);
-    const check = (node: Element, depth: number): void => {
-      if (result || depth > 14) return;
-      for (const child of Array.from(node.children)) {
-        if (isExcludedElement(child) || isInvisibleBox(child, hasLayout) || readableTextLength(child) === 0) continue;
-        if (index.rules.has(child)) {
-          result = true;
-          return;
-        }
-        if (isLayoutSkip(child)) {
-          const rect = getRectSafe(child);
-          if (!hasLayout || (rect && rect.width >= 30 && rect.height >= 20)) {
+    const containsBoundary = (element: Element): boolean => {
+      const cached = boundaryCache.get(element);
+      if (cached !== undefined) return cached;
+      let result = false;
+      const selfLen = Math.max(1, readableTextLength(element));
+      const proseSelf = isProseContainer(element, hasLayout, undefined, cachedRepeated);
+      const check = (node: Element, depth: number): void => {
+        if (result || depth > 14) return;
+        for (let child = node.firstElementChild; child; child = child.nextElementSibling) {
+          if (isExcludedElement(child) || isInvisibleBox(child, hasLayout) || readableTextLength(child) === 0) continue;
+          if (index.rules.has(child)) {
             result = true;
             return;
           }
-        }
-        if (isStructuralTranslate(child)) {
-          result = true;
-          return;
-        }
-        if (isInteractiveForm(child) && readableTextLength(child) >= 10) {
-          result = true;
-          return;
-        }
-        if (repeatedStructure(child, hasLayout)) {
-          const share = readableTextLength(child) / selfLen;
-          if (!proseSelf || share >= 0.35) {
+          if (isLayoutSkip(child)) {
+            const rect = getRectSafe(child);
+            if (!hasLayout || (rect && rect.width >= 30 && rect.height >= 20)) {
+              result = true;
+              return;
+            }
+          }
+          if (isStructuralTranslate(child)) {
             result = true;
             return;
           }
+          if (isInteractiveForm(child) && readableTextLength(child) >= 10) {
+            result = true;
+            return;
+          }
+          if (cachedRepeated(child)) {
+            const share = readableTextLength(child) / selfLen;
+            if (!proseSelf || share >= 0.35) {
+              result = true;
+              return;
+            }
+          }
+          check(child, depth + 1);
         }
-        check(child, depth + 1);
-      }
+      };
+      check(element, 0);
+      boundaryCache.set(element, result);
+      return result;
     };
-    check(element, 0);
-    boundaryCache.set(element, result);
-    return result;
-  };
 
-  const collect = (element: Element, branchDepth: number): PartitionEntry[] => {
-    if (entries.length >= limit) return [];
-    if (isExcludedElement(element) || isInvisibleBox(element, hasLayout)) return [];
-    if (readableTextLength(element) === 0) return [];
+    const collect = (element: Element, branchDepth: number): PartitionEntry[] => {
+      if (entries.length >= limit) return [];
+      if (isExcludedElement(element) || isInvisibleBox(element, hasLayout)) return [];
+      if (readableTextLength(element) === 0) return [];
 
-    // 1. Explicit rule stops descent; nested overrides surface as level-1 exceptions.
-    const explicit = index.rules.get(element);
-    if (explicit) {
-      const action = effectiveAction(element, index);
-      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
-      return [...(entry ? [entry] : []), ...collectRuleExceptions(element, action)];
-    }
-
-    // 2. Site-level skip landmark forms an atomic region; forced overrides inside surface at level 1.
-    if (isLayoutSkip(element)) {
-      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, 'skip', 0);
-      return [...(entry ? [entry] : []), ...collectRuleExceptions(element, 'skip')];
-    }
-
-    // 3. Boxless wrappers (`display: contents` or inline wrappers around blocks) introduce no box of their own.
-    if (isBoxlessWrapper(element) && !hasOwnText(element)) {
-      return layoutChildren(element, hasLayout, index).flatMap((child) => collect(child, branchDepth));
-    }
-
-    // 4. Repeated structure (table columns or card/list shared parts) + non-matching siblings in DOM order.
-    const repeated = repeatedStructure(element, hasLayout);
-    if (repeated) {
-      const out: PartitionEntry[] = [];
-      if (repeated.parts.length > 0 && repeated.items.length === 0) {
-        // Table parts
-        for (const part of repeated.parts) {
-          const action = majorityAction(part.occurrences, index);
-          const entry = makeEntry(part.occurrences, part.target, action, 0, part.repeat);
-          if (entry) out.push(entry);
-        }
-        return out;
+      // 1. Explicit rule stops descent; nested overrides surface as level-1 exceptions.
+      const explicit = index.rules.get(element);
+      if (explicit) {
+        const action = effectiveAction(element, index);
+        const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
+        return [...(entry ? [entry] : []), ...collectRuleExceptions(element, action)];
       }
-      const restSet = new Set(repeated.rest);
-      let emittedParts = false;
-      for (const child of meaningfulChildren(element, hasLayout)) {
-        if (restSet.has(child)) {
-          out.push(...collect(child, branchDepth + 1));
-          continue;
-        }
-        if (!emittedParts) {
-          emittedParts = true;
+
+      // 2. Site-level skip landmark forms an atomic region; forced overrides inside surface at level 1.
+      if (isLayoutSkip(element)) {
+        const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, 'skip', 0);
+        return [...(entry ? [entry] : []), ...collectRuleExceptions(element, 'skip')];
+      }
+
+      // 3. Boxless wrappers (`display: contents` or inline wrappers around blocks) introduce no box of their own.
+      if (isBoxlessWrapper(element) && !hasOwnText(element)) {
+        return layoutChildren(element, hasLayout, index).flatMap((child) => collect(child, branchDepth));
+      }
+
+      // 4. Repeated structure (table columns or card/list shared parts) + non-matching siblings in DOM order.
+      const repeated = cachedRepeated(element);
+      if (repeated) {
+        const out: PartitionEntry[] = [];
+        if (repeated.parts.length > 0 && repeated.items.length === 0) {
+          // Table parts
           for (const part of repeated.parts) {
             const action = majorityAction(part.occurrences, index);
             const entry = makeEntry(part.occurrences, part.target, action, 0, part.repeat);
             if (entry) out.push(entry);
           }
+          return out;
         }
-      }
-      return out;
-    }
-
-    const kids = layoutChildren(element, hasLayout, index);
-    const own = hasOwnText(element);
-
-    // 5. Single-child transparent block wrapper -> unwrap without deepening layout branch count,
-    //    unless a content landmark wraps a single prose leaf (keep `article`/`main` over `p`).
-    if (
-      !own &&
-      kids.length === 1 &&
-      isBlockLayout(kids[0]!) &&
-      !(isStructuralTranslate(element) && LEAF_PROSE_TAGS.has(kids[0]!.localName))
-    ) {
-      return collect(kids[0]!, branchDepth);
-    }
-
-    // 6. Scalable stream guard: repeating classed items without uniform parts stay one region.
-    if (isRepeatingStream(element, hasLayout) && !hasRuleInSubtree(element)) {
-      const action = effectiveAction(element, index);
-      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
-      return entry ? [entry] : [];
-    }
-
-    // 7. Split only on semantic/layout/heterogeneity boundaries, never exploding prose.
-    const prose = isProseContainer(element, hasLayout, index);
-    const proseLeaves = kids.filter((child) => PROSE_CHILD_TAGS.has(child.localName)).length;
-    if (prose && proseLeaves > 6) {
-      const action = effectiveAction(element, index);
-      const out: PartitionEntry[] = [];
-      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
-      if (entry) out.push(entry);
-      for (const child of kids) {
-        if (isLayoutSkip(child) && !index.rules.has(child)) {
-          const skipEntry = makeEntry([child], { kind: 'selector', selector: stableSelector(child) }, 'skip', 1);
-          if (skipEntry) out.push(skipEntry);
+        const restSet = new Set(repeated.rest);
+        let emittedParts = false;
+        for (const child of meaningfulChildren(element, hasLayout)) {
+          if (restSet.has(child)) {
+            out.push(...collect(child, branchDepth + 1));
+            continue;
+          }
+          if (!emittedParts) {
+            emittedParts = true;
+            for (const part of repeated.parts) {
+              const action = majorityAction(part.occurrences, index);
+              const entry = makeEntry(part.occurrences, part.target, action, 0, part.repeat);
+              if (entry) out.push(entry);
+            }
+          }
         }
+        return out;
       }
-      out.push(...collectRuleExceptions(element, action));
-      return out;
-    }
 
-    const shouldSplit =
-      branchDepth < 10 &&
-      !own &&
-      kids.length >= 2 &&
-      (
-        (!prose && containsBoundary(element)) ||
-        (prose && kids.some((child) => isLayoutSkip(child) || isStructuralTranslate(child))) ||
-        (!prose && repeatedItems(element, hasLayout).length === 0 && hasMultiColumnLayout(kids, hasLayout)) ||
-        (!prose && hasHeterogeneousChildren(element, kids, bodyLength))
-      );
+      const kids = layoutChildren(element, hasLayout, index);
+      const own = hasOwnText(element);
 
-    if (shouldSplit) {
-      const childrenEntries = kids.flatMap((child) => collect(child, branchDepth + 1));
+      // 5. Single-child transparent block wrapper -> unwrap without deepening layout branch count,
+      //    unless a content landmark wraps a single prose leaf (keep `article`/`main` over `p`).
       if (
-        childrenEntries.length >= 2 &&
-        childrenEntries.every((entry) => entry.info.level === 0 && entry.info.action === 'skip') &&
-        !index.forcedPaths.has(element) &&
-        !hasRuleInSubtree(element)
+        !own &&
+        kids.length === 1 &&
+        isBlockLayout(kids[0]!) &&
+        !(isStructuralTranslate(element) && LEAF_PROSE_TAGS.has(kids[0]!.localName))
       ) {
-        const merged = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, 'skip', 0, undefined, 0.9);
-        if (merged) return [merged];
+        return collect(kids[0]!, branchDepth);
       }
-      return childrenEntries;
+
+      // 6. Scalable stream guard: repeating classed items without uniform parts stay one region.
+      if (isRepeatingStream(element, hasLayout) && !hasRuleInSubtree(element)) {
+        const action = effectiveAction(element, index);
+        const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
+        return entry ? [entry] : [];
+      }
+
+      // 7. Split only on semantic/layout/heterogeneity boundaries, never exploding prose.
+      const prose = isProseContainer(element, hasLayout, index, cachedRepeated);
+      const proseLeaves = kids.filter((child) => PROSE_CHILD_TAGS.has(child.localName)).length;
+      if (prose && proseLeaves > 6) {
+        const action = effectiveAction(element, index);
+        const out: PartitionEntry[] = [];
+        const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
+        if (entry) out.push(entry);
+        for (const child of kids) {
+          if (isLayoutSkip(child) && !index.rules.has(child)) {
+            const skipEntry = makeEntry([child], { kind: 'selector', selector: stableSelector(child) }, 'skip', 1);
+            if (skipEntry) out.push(skipEntry);
+          }
+        }
+        out.push(...collectRuleExceptions(element, action));
+        return out;
+      }
+
+      const shouldSplit =
+        branchDepth < 10 &&
+        !own &&
+        kids.length >= 2 &&
+        (
+          (!prose && containsBoundary(element)) ||
+          (prose && kids.some((child) => isLayoutSkip(child) || isStructuralTranslate(child))) ||
+          (!prose && repeatedItems(element, hasLayout).length === 0 && hasMultiColumnLayout(kids, hasLayout)) ||
+          (!prose && hasHeterogeneousChildren(element, kids, bodyLength))
+        );
+
+      if (shouldSplit) {
+        const childrenEntries = kids.flatMap((child) => collect(child, branchDepth + 1));
+        if (
+          childrenEntries.length >= 2 &&
+          childrenEntries.every((entry) => entry.info.level === 0 && entry.info.action === 'skip') &&
+          !index.forcedPaths.has(element) &&
+          !hasRuleInSubtree(element)
+        ) {
+          const merged = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, 'skip', 0, undefined, 0.9);
+          if (merged) return [merged];
+        }
+        return childrenEntries;
+      }
+
+      // 8. Stop at semantic leaf region + any nested rule exceptions.
+      const action = effectiveAction(element, index);
+      const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
+      return [...(entry ? [entry] : []), ...collectRuleExceptions(element, action)];
+    };
+
+    for (const child of layoutChildren(document.body, hasLayout, index)) {
+      entries.push(...collect(child, 0));
+      if (entries.length >= limit) break;
     }
-
-    // 8. Stop at semantic leaf region + any nested rule exceptions.
-    const action = effectiveAction(element, index);
-    const entry = makeEntry([element], { kind: 'selector', selector: stableSelector(element) }, action, 0);
-    return [...(entry ? [entry] : []), ...collectRuleExceptions(element, action)];
-  };
-
-  for (const child of layoutChildren(document.body, hasLayout, index)) {
-    entries.push(...collect(child, 0));
-    if (entries.length >= limit) break;
-  }
-  return entries.slice(0, limit);
+    return entries.slice(0, limit);
+  });
 }
 
 /**
@@ -1488,14 +1758,16 @@ export function needsDecision(region: RegionInfo): boolean {
  * effective enabled/skip state resolved against the current rules and translatable text.
  */
 export function collectPreviewRegions(document: Document, index: RuleIndex, limit = 60): RegionInfo[] {
-  return partitionRegionEntries(document, index, limit)
-    .map((entry, idx) => {
-      const enabled = entry.info.action !== 'skip' &&
-        entry.elements.some((element) => translatableText(element, index).trim() !== '');
-      return {
-        ...entry.info,
-        id: `r${idx}`,
-        action: enabled ? 'translate' as const : 'skip' as const,
-      };
-    });
+  return withScanCache(() =>
+    partitionRegionEntries(document, index, limit)
+      .map((entry, idx) => {
+        const enabled = entry.info.action !== 'skip' &&
+          entry.elements.some((element) => translatableText(element, index).trim() !== '');
+        return {
+          ...entry.info,
+          id: `r${idx}`,
+          action: enabled ? 'translate' as const : 'skip' as const,
+        };
+      }),
+  );
 }
