@@ -34,7 +34,7 @@ const server = createServer(async (request, response) => {
       const text = question?.instructions ?? '';
       answers[id] = {
         type: 'choice',
-        choice: text.includes('<main>') ? 'translate' : 'skip',
+        choice: /<(main|article|section|h[1-6]|p)>/.test(text) ? 'translate' : 'skip',
         confidence: 0.95,
         probabilities: {},
       };
