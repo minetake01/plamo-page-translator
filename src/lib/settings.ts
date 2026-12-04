@@ -1,3 +1,4 @@
+import { clampConcurrency, DEFAULT_CONCURRENCY } from './concurrency';
 import type { Settings, SitePolicy } from './types';
 
 export const STORAGE_KEY = 'plamo-settings';
@@ -12,7 +13,7 @@ export const DEFAULT_SETTINGS: Settings = {
   autoTranslate: true,
   sitePolicies: {},
   timeoutMs: 20_000,
-  concurrency: 2,
+  concurrency: DEFAULT_CONCURRENCY,
   addSpecialTokens: true,
   langChange: true,
   shortTextMin: 2,
@@ -55,8 +56,7 @@ export function mergeSettings(raw: unknown): Settings {
   if (typeof merged.model !== 'string' || merged.model.trim() === '') {
     merged.model = DEFAULT_SETTINGS.model;
   }
-  if (merged.concurrency < 1) merged.concurrency = 1;
-  if (merged.concurrency > 4) merged.concurrency = 4;
+  merged.concurrency = clampConcurrency(merged.concurrency);
   if (merged.timeoutMs < 1_000) merged.timeoutMs = 1_000;
   return merged;
 }

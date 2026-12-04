@@ -1,3 +1,5 @@
+import { clampConcurrency } from './concurrency';
+
 interface QueuedJob {
   priority: boolean;
   concurrency: number;
@@ -6,11 +8,6 @@ interface QueuedJob {
 
 export interface TranslationScheduler {
   run(key: string, concurrency: number, priority: boolean, task: () => Promise<string>): Promise<string>;
-}
-
-function clampConcurrency(value: number): number {
-  if (!Number.isFinite(value)) return 2;
-  return Math.max(1, Math.min(4, Math.floor(value)));
 }
 
 /**

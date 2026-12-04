@@ -22,6 +22,7 @@ import {
   type RuleIndex,
   type TextUnit,
 } from '../lib/dom';
+import { clampConcurrency } from '../lib/concurrency';
 import { applyMarkdown, restoreMarkdown, serializeInline, type MarkdownState } from '../lib/markdown';
 import { send } from '../lib/messages';
 import {
@@ -531,7 +532,7 @@ async function runWorker(): Promise<void> {
 
 function pumpWorkers(): void {
   if (mode === 'source' || document.visibilityState !== 'visible') return;
-  const limit = Math.max(1, Math.min(4, settings?.concurrency ?? 2));
+  const limit = clampConcurrency(settings?.concurrency);
   if (activeQueue.length === 0) {
     if (activeWorkers === 0) updateProgressStatus();
     return;

@@ -27,6 +27,15 @@ describe('mergeSettings', () => {
   });
 });
 
+describe('concurrency setting', () => {
+  it('keeps values up to 16 and clamps larger ones', () => {
+    expect(mergeSettings({ concurrency: 16 }).concurrency).toBe(16);
+    expect(mergeSettings({ concurrency: 20 }).concurrency).toBe(16);
+    expect(mergeSettings({ concurrency: 0 }).concurrency).toBe(1);
+    expect(mergeSettings({ concurrency: undefined }).concurrency).toBe(2);
+  });
+});
+
 describe('shouldAutoTranslate', () => {
   const origin = 'https://example.com';
 

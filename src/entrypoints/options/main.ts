@@ -1,3 +1,4 @@
+import { clampConcurrency, DEFAULT_CONCURRENCY } from '../../lib/concurrency';
 import { LANGUAGES } from '../../lib/languages';
 import { send } from '../../lib/messages';
 import type { Settings } from '../../lib/types';
@@ -107,7 +108,7 @@ function read(): Settings {
     model: model.value.trim(),
     apiKey: apiKey.value,
     timeoutMs: Number(timeoutMs.value) || 20_000,
-    concurrency: Math.max(1, Math.min(4, Number(concurrency.value) || 2)),
+    concurrency: clampConcurrency(Number(concurrency.value) || DEFAULT_CONCURRENCY),
     addSpecialTokens: addSpecialTokens.checked,
     targetLang: targetLang.value,
     form: form.value === 'plain' ? 'plain' : 'polite',

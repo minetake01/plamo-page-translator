@@ -45,6 +45,31 @@ describe('createTranslationScheduler', () => {
     expect(running).toBe(0);
   });
 
+  it('runs up to 16 requests in parallel when the setting allows it', async () => {
+    const scheduler = createTranslationScheduler();
+    let running = 0;
+    let peak = 0;
+    const gates = Array.from({ length: 16 }, () => deferred<string>());
+
+    const tasks = gates.map((gate, index) =>
+      scheduler.run(`wide${index}`, 16, true, async () => {
+        running += 1;
+        peak = Math.max(peak, running);
+        const value = await gate.promise;
+        running -= 1;
+        return value;
+      }),
+    );
+
+    await Promise.resolve();
+    expect(running).toBe(16);
+    expect(peak).toBe(16);
+
+    for (const gate of gates) gate.resolve('ok');
+    expect(await Promise.all(tasks)).toEqual(Array.from({ length: 16 }, () => 'ok'));
+    expect(running).toBe(0);
+  });
+
   it('deduplicates concurrent requests with the same key', async () => {
     const scheduler = createTranslationScheduler();
     const gate = deferred<string>();
